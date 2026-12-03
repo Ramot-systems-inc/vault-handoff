@@ -64,6 +64,23 @@ async function importPublic(raw: Uint8Array<ArrayBuffer>): Promise<CryptoKey> {
 }
 
 /** Validates a sealed envelope's shape without opening it (relays use this). */
+/**
+ * The hand-off verification code (SPEC section 8.5): six digits from the
+ * requester's public key. The requester's screen and the donor's approval
+ * prompt both show it; comparing them (aloud, on chat) proves the server
+ * relayed the requester's own key and not one of its own.
+ */
+export async function handoffCode(publicKey: string): Promise<string> {
+    const raw = publicKeyBytes(publicKey);
+    const label = new TextEncoder().encode("vault-handoff/v1 code\0");
+    const input = new Uint8Array(label.length + raw.length);
+    input.set(label);
+    input.set(raw, label.length);
+    const digest = new DataView(await subtle().digest("SHA-256", input));
+    const n = String(digest.getUint32(0) % 1_000_000).padStart(6, "0");
+    return `${n.slice(0, 3)} ${n.slice(3)}`;
+}
+
 export function checkSealedShape(value: unknown): Sealed {
     if (!value || typeof value !== "object")
         throw new VaultError("invalid", "Missing sealed payload");

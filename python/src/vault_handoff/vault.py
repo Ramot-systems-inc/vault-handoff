@@ -21,7 +21,7 @@ import signal
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Generic, Protocol, TypeVar
@@ -29,7 +29,9 @@ from typing import Any, Generic, Protocol, TypeVar
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from . import kdf as _kdf
+from .alerts import Alerter, AlertsOption
 from .kdf import DEFAULT_KDF, KdfParams, KeyFile
+from .policy import HandoffPolicySource, approval_for, approval_of, policy_getter
 from .protocol import (
     CHALLENGE_TTL_MS,
     HANDOFF_TTL_MS,
@@ -94,7 +96,11 @@ class _Handoff:
     name: str
     public_key: str
     created_at: int
+    approval: str = "manual"
+    username: str | None = None
+    ip: str | None = None
     answer: dict[str, str] | None = None
+    declined: bool = False
 
 
 @dataclass
@@ -103,6 +109,7 @@ class _State:
     epoch: str | None = None
     verified: dict[str, str] = field(default_factory=dict)
     failures: dict[str, list[int]] = field(default_factory=dict)
+    handoff_requests: dict[str, list[int]] = field(default_factory=dict)
     challenges: dict[str, _Challenge] = field(default_factory=dict)
     handoffs: dict[str, _Handoff] = field(default_factory=dict)
     unlock_hooks: list[Callable[[], None]] = field(default_factory=list)
@@ -178,7 +185,15 @@ class Vault(Generic[H]):
         nudge: Callable[[], None] | None = None,
         on_created: Callable[[H, str], None] | None = None,
         now: Callable[[], int] = _now_ms,
+        handoff_policy: HandoffPolicySource | None = None,
+        alerts: AlertsOption | None = None,
+        max_handoff_requests: int = 10,
+        env: Mapping[str, str] | None = None,
     ) -> None:
+        """``handoff_policy``: who may get the password unattended (SPEC 8.3);
+        default: the file ``VAULT_HANDOFF_POLICY`` names, else everyone manual.
+        ``alerts``: where security alerts go (SPEC 10); default: from the
+        environment; ``False`` turns them off."""
         if not re.fullmatch(r"[\x21-\x7e]{1,64}", app_id):
             raise ValueError("app_id must be 1-64 printable ASCII characters")
         if not subkeys:
@@ -195,6 +210,9 @@ class Vault(Generic[H]):
         self._nudge = nudge
         self._on_created = on_created
         self._now = now
+        self._policy = policy_getter(handoff_policy, env)
+        self._max_handoff_requests = max_handoff_requests
+        self._alert = Alerter(app_id, alerts, now, env)
         self._dir = Path(data_dir).resolve()
         self._key_path = self._dir / key_file
         stem = key_file.removesuffix(".json")
@@ -235,6 +253,9 @@ class Vault(Generic[H]):
                 "canShare": p.can_share and p.sid is not None,
                 "colleaguesVerified": colleagues,
                 "needsRefresh": p.sid is None,
+                "handoffApproval": (
+                    approval_of(self._policy(), p) if p.can_share else "deny"
+                ),
             }
 
     @property
@@ -283,6 +304,18 @@ class Vault(Generic[H]):
         except Exception:
             log.exception("audit hook failed")
 
+    def security(
+        self,
+        kind: str,
+        who: Principal | None,
+        detail: str,
+        about: Any = None,
+    ) -> None:
+        """Raises a security alert (SPEC section 10) about ``about`` (default:
+        ``who``) and audits it. Never raises."""
+        self._alert(kind, about if about is not None else who, detail)
+        self._log("security.alert", who, subject=kind)
+
     # --- principals & rate limiting ---------------------------------------------------
 
     @staticmethod
@@ -301,9 +334,10 @@ class Vault(Generic[H]):
             self._s.failures.pop(user_id, None)
         return recent
 
-    def _assert_not_rate_limited(self, user_id: str, t: int) -> None:
-        recent = self._recent_failures(user_id, t)
+    def _assert_not_rate_limited(self, p: Principal, t: int) -> None:
+        recent = self._recent_failures(p.user_id, t)
         if len(recent) >= self._max_failures:
+            self.security("password_guessing", p, "Another attempt while rate-limited")
             raise VaultError(
                 "rate_limited",
                 "Too many wrong passwords. Try again later.",
@@ -315,6 +349,13 @@ class Vault(Generic[H]):
         recent.append(t)
         self._s.failures[p.user_id] = recent
         self._log("vault.password_failed", p)
+        if len(recent) == self._max_failures:
+            self.security(
+                "password_guessing",
+                p,
+                f"{self._max_failures} wrong DB passwords within "
+                f"{round(self._window / 60_000)} minutes",
+            )
         if self._s.handle is None:
             log.warning("wrong DB password (user=%s)", p.user_id)
 
@@ -323,6 +364,9 @@ class Vault(Generic[H]):
     def issue_challenge(self, p: Principal | None, purpose: object) -> dict[str, Any]:
         p = self._require_sid(p)
         if purpose not in PURPOSES:
+            self.security(
+                "tampered_message", p, "Challenge requested for an unknown purpose"
+            )
             raise VaultError("invalid", "Unknown purpose")
         pair = new_key_pair()
         with self._mutex:
@@ -345,26 +389,52 @@ class Vault(Generic[H]):
         return {"id": cid, "publicKey": pair.public_key, "expiresAt": expires_at}
 
     def _open_sealed(
-        self, p: Principal, purpose: str, sealed: object
-    ) -> dict[str, Any]:
+        self, p: Principal, purpose: str, sealed: object, fields: tuple[str, ...]
+    ) -> dict[str, str]:
+        """Consumes the challenge (whatever happens next), opens the message and
+        reads its password fields. Anything but a clean, current challenge of
+        this session and purpose raises an alert; so does a message that fails
+        to open (only a forged or altered one does)."""
         cid = sealed.get("challenge") if isinstance(sealed, dict) else None
         if not isinstance(cid, str):
+            self.security(
+                "tampered_message", p, f"A {purpose} request without a sealed message"
+            )
             raise VaultError("invalid", "Missing challenge")
         with self._mutex:
-            c = self._s.challenges.pop(cid, None)  # consumed whatever happens next
-        if (
-            c is None
-            or c.expires_at <= self._now()
-            or c.sid != p.sid
-            or (c.purpose != purpose)
-        ):
-            raise VaultError("gone", "The challenge is unknown or expired. Try again.")
-        return open_sealed(
-            c.private_key,
-            c.public_key,
-            server_context(self.app_id, purpose, cid),
-            sealed,
-        )
+            c = self._s.challenges.pop(cid, None)
+        gone = VaultError("gone", "The challenge is unknown or expired. Try again.")
+        if c is None:
+            self.security(
+                "challenge_misuse",
+                p,
+                f"A {purpose} message for a challenge this server never issued "
+                "(a replay, or a restart mid-login)",
+            )
+            raise gone
+        if c.sid != p.sid or c.purpose != purpose:
+            self.security(
+                "challenge_misuse",
+                p,
+                f"A {purpose} message sealed to another login's challenge"
+                if c.sid != p.sid
+                else f"A {purpose} message sealed to a {c.purpose} challenge",
+            )
+            raise gone
+        if c.expires_at <= self._now():
+            raise gone
+        try:
+            payload = open_sealed(
+                c.private_key,
+                c.public_key,
+                server_context(self.app_id, purpose, cid),
+                sealed,
+            )
+            return {f: password_field(payload, f) for f in fields}
+        except VaultError as error:
+            if error.code == "invalid":
+                self.security("tampered_message", p, error.message)
+            raise
 
     # --- unlock ---------------------------------------------------------------------
 
@@ -468,14 +538,17 @@ class Vault(Generic[H]):
         """Unlocks or verifies (``submit``), or chooses a new store's password (``create``)."""
         p = self._require_sid(p)
         if purpose not in ("submit", "create"):
+            self.security(
+                "tampered_message", p, "A password submitted for an unknown purpose"
+            )
             raise VaultError("invalid", 'purpose must be "submit" or "create"')
         with self._serial:
             t = self._now()
             with self._mutex:
-                self._assert_not_rate_limited(p.user_id, t)
-            password = password_field(
-                self._open_sealed(p, str(purpose), sealed), "password"
-            )
+                self._assert_not_rate_limited(p, t)
+            password = self._open_sealed(p, str(purpose), sealed, ("password",))[
+                "password"
+            ]
             if purpose == "create":
                 return self._create(p, password)
 
@@ -518,10 +591,9 @@ class Vault(Generic[H]):
                 raise VaultError("unverified", "Enter the DB password first")
             t = self._now()
             with self._mutex:
-                self._assert_not_rate_limited(p.user_id, t)
-            payload = self._open_sealed(p, "change", sealed)
-            current = password_field(payload, "current")
-            nxt = password_field(payload, "next")
+                self._assert_not_rate_limited(p, t)
+            fields = self._open_sealed(p, "change", sealed, ("current", "next"))
+            current, nxt = fields["current"], fields["next"]
             file = _kdf.read_key_file(self._key_path)
             if file is None or not _kdf.check_verifier(file.verifier, current):
                 with self._mutex:
@@ -575,13 +647,27 @@ class Vault(Generic[H]):
         ]:
             del self._s.handoffs[rid]
 
-    def _require_sharer(self, p: Principal | None, role: str) -> Principal:
+    def _require_sharer(
+        self, p: Principal | None, role: str, alert_as: str | None = None
+    ) -> Principal:
+        """``alert_as``: the app never offers this call to such a login (e.g.
+        answering without the password), so a refusal is suspicious."""
         p = self._require_sid(p)
         if not p.can_share:
+            if alert_as:
+                self.security(
+                    "unauthorized_action", p, f"{alert_as} by a login that can't share"
+                )
             raise VaultError(
                 "forbidden", "This login can't take part in password hand-offs"
             )
         if role == "donor" and not self.is_verified(p.sid):
+            if alert_as:
+                self.security(
+                    "unauthorized_action",
+                    p,
+                    f"{alert_as} by a login without the password",
+                )
             raise VaultError(
                 "unverified",
                 "Only a login that entered the DB password can hand it over",
@@ -591,7 +677,14 @@ class Vault(Generic[H]):
     def request_handoff(
         self, p: Principal | None, public_key: object
     ) -> dict[str, Any]:
-        p = self._require_sharer(p, "requester")
+        p = self._require_sharer(p, "requester", "A hand-off request")
+        approval = approval_of(self._policy(), p)
+        if approval == "deny":
+            self.security("handoff_denied", p, "Asked colleagues for the DB password")
+            raise VaultError(
+                "forbidden",
+                "This login may not receive the password from a colleague: type it",
+            )
         with self._mutex:
             if self._s.handle is None:
                 raise VaultError(
@@ -599,8 +692,36 @@ class Vault(Generic[H]):
                 )
             if self.is_verified(p.sid):
                 raise VaultError("conflict", "This login is already verified")
-            public_key_bytes(public_key)
+            try:
+                public_key_bytes(public_key)
+            except VaultError:
+                self.security(
+                    "tampered_message",
+                    p,
+                    "A hand-off request with an invalid public key",
+                )
+                raise
             t = self._now()
+            recent = [
+                x
+                for x in self._s.handoff_requests.get(p.user_id, [])
+                if t - x < self._window
+            ]
+            if len(recent) >= self._max_handoff_requests:
+                self._s.handoff_requests[p.user_id] = recent
+                self.security(
+                    "handoff_flood",
+                    p,
+                    f"More than {self._max_handoff_requests} hand-off requests "
+                    f"within {round(self._window / 60_000)} minutes",
+                )
+                raise VaultError(
+                    "rate_limited",
+                    "Too many requests for the password. Try again later.",
+                    self._window - (t - recent[0]),
+                )
+            recent.append(t)
+            self._s.handoff_requests[p.user_id] = recent
             self._sweep_handoffs(t)
             for rid in [rid for rid, r in self._s.handoffs.items() if r.sid == p.sid]:
                 del self._s.handoffs[rid]
@@ -610,12 +731,15 @@ class Vault(Generic[H]):
                 )
             rid = _id()
             self._s.handoffs[rid] = _Handoff(
-                rid,
-                p.sid,
-                p.user_id,
-                p.name,
-                str(public_key),
-                t,  # type: ignore[arg-type]
+                id=rid,
+                sid=p.sid,  # type: ignore[arg-type]
+                user_id=p.user_id,
+                name=p.name,
+                public_key=str(public_key),
+                created_at=t,
+                approval=approval,
+                username=p.username,
+                ip=p.ip,
             )
         self._log("handoff.requested", p)
         if self._nudge:
@@ -630,51 +754,114 @@ class Vault(Generic[H]):
         }
 
     def list_handoffs(self, p: Principal | None) -> list[dict[str, Any]]:
+        """The open requests a donor may answer (never its own session's)."""
         p = self._require_sharer(p, "donor")
+        # The policy may have changed since the request was made: re-read it.
+        policy = self._policy()
+        out: list[dict[str, Any]] = []
         with self._mutex:
             self._sweep_handoffs(self._now())
-            return [
-                {
+            for r in self._s.handoffs.values():
+                if r.answer is not None or r.declined or r.sid == p.sid:
+                    continue
+                current = approval_for(policy, r.user_id, r.username)
+                if current == "deny":
+                    continue
+                item: dict[str, Any] = {
                     "id": r.id,
                     "requesterUserId": r.user_id,
                     "requesterName": r.name,
-                    "publicKey": r.public_key,
-                    "expiresAt": r.created_at + HANDOFF_TTL_MS,
                 }
-                for r in self._s.handoffs.values()
-                if r.answer is None and r.sid != p.sid
-            ]
+                if r.username:
+                    item["requesterUsername"] = r.username
+                item["publicKey"] = r.public_key
+                item["expiresAt"] = r.created_at + HANDOFF_TTL_MS
+                item["approval"] = (
+                    "auto" if current == "auto" and r.approval == "auto" else "manual"
+                )
+                out.append(item)
+        return out
+
+    def _open_request_for(self, p: Principal, request_id: str) -> _Handoff:
+        """An open request another login may answer or decline. Call with the mutex."""
+        self._sweep_handoffs(self._now())
+        r = self._s.handoffs.get(request_id)
+        if r is None or r.declined:
+            raise VaultError("gone", "The request is no longer open")
+        if r.sid == p.sid:
+            self.security(
+                "handoff_probe", p, "A login tried to answer its own hand-off request"
+            )
+            raise VaultError("forbidden", "A login can't hand the password to itself")
+        if r.answer is not None:
+            raise VaultError("conflict", "A colleague already handed the password over")
+        return r
 
     def answer_handoff(
         self, p: Principal | None, request_id: str, sealed: object
     ) -> dict[str, bool]:
-        p = self._require_sharer(p, "donor")
+        """A donor's sealed answer. The first one wins."""
+        p = self._require_sharer(p, "donor", "A hand-off answer")
+        policy = self._policy()
         with self._mutex:
-            self._sweep_handoffs(self._now())
-            r = self._s.handoffs.get(request_id)
-            if r is None:
-                raise VaultError("gone", "The request is no longer open")
-            if r.sid == p.sid:
-                raise VaultError(
-                    "forbidden", "A login can't hand the password to itself"
+            r = self._open_request_for(p, request_id)
+            if approval_for(policy, r.user_id, r.username) == "deny":
+                self.security(
+                    "handoff_denied",
+                    p,
+                    "A colleague answered a request the policy denies",
+                    about=r,
                 )
-            if r.answer is not None:
-                raise VaultError(
-                    "conflict", "A colleague already handed the password over"
+                raise VaultError("forbidden", "This login may not receive the password")
+            try:
+                shape = check_sealed_shape(sealed)
+            except VaultError:
+                self.security(
+                    "tampered_message",
+                    p,
+                    "A hand-off answer that isn't a sealed message",
                 )
-            shape = check_sealed_shape(sealed)
+                raise
             r.answer = {**shape, "donorName": p.name, "donorUserId": p.user_id}
         self._log("handoff.answered", p, subject=r.name)
         return {"ok": True}
 
+    def decline_handoff(self, p: Principal | None, request_id: str) -> dict[str, bool]:
+        """A donor refuses a request ("I don't know this person"): it closes for
+        every donor, the requester sees ``declined``, and staff get an alert
+        about the requester."""
+        p = self._require_sharer(p, "donor", "A hand-off decline")
+        with self._mutex:
+            r = self._open_request_for(p, request_id)
+            r.declined = True
+        self._log("handoff.declined", p, subject=r.name)
+        self.security(
+            "handoff_declined",
+            p,
+            f"{p.name} ({p.username or f'user id {p.user_id}'}) declined the request",
+            about=r,
+        )
+        return {"declined": True}
+
     def poll_handoff(self, p: Principal | None, request_id: str) -> dict[str, Any]:
+        """The requester polls its request. An answer is delivered once."""
         p = self._require_sharer(p, "requester")
         with self._mutex:
             t = self._now()
             self._sweep_handoffs(t)
             r = self._s.handoffs.get(request_id)
-            if r is None or r.sid != p.sid:
+            if r is not None and r.sid != p.sid:
+                self.security(
+                    "handoff_probe",
+                    p,
+                    f"A login polled another login's hand-off request ({r.name})",
+                )
                 return {"state": "expired"}
+            if r is None:
+                return {"state": "expired"}
+            if r.declined:
+                del self._s.handoffs[request_id]
+                return {"state": "declined"}
             if r.answer is None:
                 return {"state": "pending", "expiresAt": r.created_at + HANDOFF_TTL_MS}
             del self._s.handoffs[request_id]
@@ -703,6 +890,11 @@ class Vault(Generic[H]):
         """``POST /lock``: a verified session locks the vault (e.g. before a snapshot)."""
         p = self._require_sid(p)
         if not self.is_verified(p.sid):
+            self.security(
+                "unauthorized_action",
+                p,
+                "A lock request by a login without the password",
+            )
             raise VaultError("unverified", "Only a verified login can lock the vault")
         self.lock(p)
         return {"locked": True}
@@ -717,6 +909,7 @@ class Vault(Generic[H]):
     def reset_for_tests(self) -> None:
         self.lock()
         self._s.failures.clear()
+        self._s.handoff_requests.clear()
         self._s.unlock_hooks.clear()
 
     def _install_signal_handlers(self) -> None:

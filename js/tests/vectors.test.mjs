@@ -4,7 +4,12 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { context, pad } from "../dist/protocol.js";
-import { importPrivateKeyForTestVector, open, sealForTestVector } from "../dist/seal.js";
+import {
+    handoffCode,
+    importPrivateKeyForTestVector,
+    open,
+    sealForTestVector,
+} from "../dist/seal.js";
 import { checkVerifier, deriveKeys, makeVerifier } from "../dist/server/index.js";
 import { fromB64u } from "../dist/protocol.js";
 
@@ -59,4 +64,8 @@ test("deterministic seals match and open", async () => {
             c.payload,
         );
     }
+});
+
+test("hand-off verification codes match", async () => {
+    for (const c of v.handoffCodes) assert.equal(await handoffCode(c.publicKey), c.code);
 });

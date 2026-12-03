@@ -34,6 +34,8 @@ import {
     type VaultStatus,
 } from "../protocol.js";
 import { checkSealedShape, newKeyPair, open, publicKeyBytes } from "../seal.js";
+import { type AlertsOption, createAlerter, type SecurityEventKind } from "./alerts.js";
+import { approvalFor, type HandoffPolicySource, policyGetter } from "./policy.js";
 import {
     checkVerifier,
     DEFAULT_KDF,
@@ -90,7 +92,9 @@ export type AuditAction =
     | "vault.password_changed"
     | "vault.locked"
     | "handoff.requested"
-    | "handoff.answered";
+    | "handoff.answered"
+    | "handoff.declined"
+    | "security.alert";
 
 export type AuditEvent = {
     action: AuditAction;
@@ -127,7 +131,21 @@ export type VaultOptions<H> = {
     nudge?: () => void;
     /** After a store was created (by `create`, or on unlock when only the key file existed). */
     onCreated?: (handle: H, actor: string) => void | Promise<void>;
+    /**
+     * Who a donor's browser may hand the password to unattended (SPEC section
+     * 8.3). Default: the file `VAULT_HANDOFF_POLICY` names, else everyone manual.
+     */
+    handoffPolicy?: HandoffPolicySource;
+    /**
+     * Where security alerts go (SPEC section 10). Default: from the environment
+     * (`alertsFromEnv`). `false` turns them off; events are still logged.
+     */
+    alerts?: AlertsOption;
+    /** Hand-off requests one user may make per rate-limit window. Default 10. */
+    maxHandoffRequests?: number;
     now?: () => number;
+    /** Where the defaults read their settings. Default `process.env`. */
+    env?: Record<string, string | undefined>;
 };
 
 type OpenChallenge = {
@@ -142,10 +160,14 @@ type HandoffRequest = {
     id: string;
     sid: string;
     userId: string;
+    username?: string;
     name: string;
+    ip?: string;
     publicKey: string;
     createdAt: number;
+    approval: "auto" | "manual";
     answer: (Sealed & { donorName: string; donorUserId: string }) | null;
+    declined: boolean;
 };
 
 type State = {
@@ -153,6 +175,7 @@ type State = {
     epoch: string | null;
     verified: Map<string, string>;
     failures: Map<string, Array<number>>;
+    handoffRequests: Map<string, Array<number>>;
     challenges: Map<string, OpenChallenge>;
     handoffs: Map<string, HandoffRequest>;
     busy: Promise<unknown>;
@@ -177,6 +200,7 @@ function stateFor(key: string): State {
             epoch: null,
             verified: new Map(),
             failures: new Map(),
+            handoffRequests: new Map(),
             challenges: new Map(),
             handoffs: new Map(),
             busy: Promise.resolve(),
@@ -216,6 +240,38 @@ export function createVault<H>(options: VaultOptions<H>) {
     const pendingPath = path.join(dataDir, keyName.replace(/\.json$/, "") + ".pending.json");
     const stateKey = `${appId}\0${dataDir}`;
     const s = stateFor(stateKey);
+    const env = options.env ?? process.env;
+    const policy = policyGetter(options.handoffPolicy, env);
+    const maxHandoffRequests = options.maxHandoffRequests ?? 10;
+    const alert = createAlerter(appId, options.alerts, now, env);
+
+    /** Raises a security alert (and an audit line) about `who`. */
+    function security(
+        kind: SecurityEventKind,
+        who: Principal | null,
+        detail: string,
+        about?: Pick<Principal, "userId" | "username" | "name" | "ip">,
+    ): void {
+        const suspect = about ?? who;
+        alert(kind, suspect, detail);
+        log("security.alert", who, { subject: kind });
+    }
+
+    /** Runs `fn`; a VaultError of one of `codes` also raises an alert. */
+    async function alerting<T>(
+        kind: SecurityEventKind,
+        p: Principal | null,
+        codes: ReadonlyArray<string>,
+        fn: () => T | Promise<T>,
+    ): Promise<T> {
+        try {
+            return await fn();
+        } catch (error) {
+            if (error instanceof VaultError && codes.includes(error.code))
+                security(kind, p, error.message);
+            throw error;
+        }
+    }
 
     const handle = (): H | null => s.handle as H | null;
 
@@ -271,6 +327,7 @@ export function createVault<H>(options: VaultOptions<H>) {
             canShare: p.canShare && p.sid !== null,
             colleaguesVerified: colleaguesVerified(p.sid),
             needsRefresh: p.sid === null,
+            handoffApproval: p.canShare ? approvalFor(policy(), p) : "deny",
         };
     }
 
@@ -313,14 +370,16 @@ export function createVault<H>(options: VaultOptions<H>) {
         return list;
     }
 
-    function assertNotRateLimited(userId: string, t: number): void {
-        const list = recentFailures(userId, t);
-        if (list.length >= maxFailures)
+    function assertNotRateLimited(p: Principal, t: number): void {
+        const list = recentFailures(p.userId, t);
+        if (list.length >= maxFailures) {
+            security("password_guessing", p, "Another attempt while rate-limited");
             throw new VaultError(
                 "rate_limited",
                 "Too many wrong passwords. Try again later.",
                 windowMs - (t - list[0]),
             );
+        }
     }
 
     function recordFailure(p: Principal, t: number): void {
@@ -328,6 +387,12 @@ export function createVault<H>(options: VaultOptions<H>) {
         list.push(t);
         s.failures.set(p.userId, list);
         log("vault.password_failed", p);
+        if (list.length === maxFailures)
+            security(
+                "password_guessing",
+                p,
+                `${maxFailures} wrong DB passwords within ${Math.round(windowMs / 60_000)} minutes`,
+            );
         if (s.handle === null) console.warn(`[vault-handoff] wrong DB password (user=${p.userId})`);
     }
 
@@ -339,8 +404,10 @@ export function createVault<H>(options: VaultOptions<H>) {
 
     async function issueChallenge(p: Principal | null, purpose: unknown): Promise<Challenge> {
         requireSid(p);
-        if (!PURPOSES.includes(purpose as Purpose))
+        if (!PURPOSES.includes(purpose as Purpose)) {
+            security("tampered_message", p, "Challenge requested for an unknown purpose");
             throw new VaultError("invalid", "Unknown purpose");
+        }
         const t = now();
         sweepChallenges(t);
         const mine = [...s.challenges].filter(([, c]) => c.sid === p.sid);
@@ -355,19 +422,55 @@ export function createVault<H>(options: VaultOptions<H>) {
         return { id: cid, publicKey: pair.publicKey, expiresAt };
     }
 
-    /** Consumes the challenge (whatever happens next) and opens the message. */
+    /**
+     * Consumes the challenge (whatever happens next), opens the message and
+     * reads its password fields. Anything but a clean, current challenge of
+     * this session and purpose raises an alert; so does a message that fails
+     * to open (only a forged or altered one does).
+     */
     async function openSealed(
         p: Principal & { sid: string },
         purpose: Purpose,
         sealed: unknown,
-    ): Promise<Record<string, unknown>> {
+        fields: ReadonlyArray<string>,
+    ): Promise<Record<string, string>> {
         const cid = (sealed as { challenge?: unknown } | null)?.challenge;
-        if (typeof cid !== "string") throw new VaultError("invalid", "Missing challenge");
+        if (typeof cid !== "string") {
+            security("tampered_message", p, `A ${purpose} request without a sealed message`);
+            throw new VaultError("invalid", "Missing challenge");
+        }
         const c = s.challenges.get(cid);
         s.challenges.delete(cid);
-        if (!c || c.expiresAt <= now() || c.sid !== p.sid || c.purpose !== purpose)
-            throw new VaultError("gone", "The challenge is unknown or expired. Try again.");
-        return open(c.privateKey, c.publicKey, serverContext(appId, purpose, cid), sealed);
+        const gone = () =>
+            new VaultError("gone", "The challenge is unknown or expired. Try again.");
+        if (!c) {
+            security(
+                "challenge_misuse",
+                p,
+                `A ${purpose} message for a challenge this server never issued (a replay, or a restart mid-login)`,
+            );
+            throw gone();
+        }
+        if (c.sid !== p.sid || c.purpose !== purpose) {
+            security(
+                "challenge_misuse",
+                p,
+                c.sid !== p.sid
+                    ? `A ${purpose} message sealed to another login's challenge`
+                    : `A ${purpose} message sealed to a ${c.purpose} challenge`,
+            );
+            throw gone();
+        }
+        if (c.expiresAt <= now()) throw gone();
+        return alerting("tampered_message", p, ["invalid"], async () => {
+            const payload = await open(
+                c.privateKey,
+                c.publicKey,
+                serverContext(appId, purpose, cid),
+                sealed,
+            );
+            return Object.fromEntries(fields.map((f) => [f, passwordField(payload, f)]));
+        });
     }
 
     // --- unlock -------------------------------------------------------------------------
@@ -481,12 +584,14 @@ export function createVault<H>(options: VaultOptions<H>) {
         sealed: unknown,
     ): Promise<SubmitResult> {
         requireSid(p);
-        if (purpose !== "submit" && purpose !== "create")
+        if (purpose !== "submit" && purpose !== "create") {
+            security("tampered_message", p, "A password submitted for an unknown purpose");
             throw new VaultError("invalid", 'purpose must be "submit" or "create"');
+        }
         return serialised(async () => {
             const t = now();
-            assertNotRateLimited(p.userId, t);
-            const password = passwordField(await openSealed(p, purpose, sealed), "password");
+            assertNotRateLimited(p, t);
+            const { password } = await openSealed(p, purpose, sealed, ["password"]);
             if (purpose === "create") return createStore(p, password);
 
             if (s.handle !== null) {
@@ -526,10 +631,8 @@ export function createVault<H>(options: VaultOptions<H>) {
             if (!isVerified(p.sid))
                 throw new VaultError("unverified", "Enter the DB password first");
             const t = now();
-            assertNotRateLimited(p.userId, t);
-            const payload = await openSealed(p, "change", sealed);
-            const current = passwordField(payload, "current");
-            const next = passwordField(payload, "next");
+            assertNotRateLimited(p, t);
+            const { current, next } = await openSealed(p, "change", sealed, ["current", "next"]);
             const file = readKeyFile(keyPath);
             if (!file || !(await checkVerifier(file.verifier, current))) {
                 recordFailure(p, t);
@@ -576,31 +679,71 @@ export function createVault<H>(options: VaultOptions<H>) {
             if (t - r.createdAt > HANDOFF_TTL_MS || isVerified(r.sid)) s.handoffs.delete(rid);
     }
 
+    /**
+     * `alertAs`: the app never offers this call to such a login (e.g. answering
+     * without the password), so a refusal is suspicious, not a UI race.
+     */
     function requireSharer(
         p: Principal | null,
         role: "requester" | "donor",
+        alertAs?: string,
     ): asserts p is Principal & { sid: string } {
         requireSid(p);
-        if (!p.canShare)
+        if (!p.canShare) {
+            if (alertAs)
+                security("unauthorized_action", p, `${alertAs} by a login that can't share`);
             throw new VaultError("forbidden", "This login can't take part in password hand-offs");
-        if (role === "donor" && !isVerified(p.sid))
+        }
+        if (role === "donor" && !isVerified(p.sid)) {
+            if (alertAs)
+                security("unauthorized_action", p, `${alertAs} by a login without the password`);
             throw new VaultError(
                 "unverified",
                 "Only a login that entered the DB password can hand it over",
             );
+        }
     }
 
     /** A requester asks colleagues' browsers for the password. */
     function requestHandoff(p: Principal | null, publicKey: unknown): HandoffCreated {
-        requireSharer(p, "requester");
+        requireSharer(p, "requester", "A hand-off request");
+        const approval = approvalFor(policy(), p);
+        if (approval === "deny") {
+            security("handoff_denied", p, "Asked colleagues for the DB password");
+            throw new VaultError(
+                "forbidden",
+                "This login may not receive the password from a colleague: type it",
+            );
+        }
         if (s.handle === null)
             throw new VaultError(
                 "locked",
                 "The vault is locked: nobody can hand the password over",
             );
         if (isVerified(p.sid)) throw new VaultError("conflict", "This login is already verified");
-        publicKeyBytes(publicKey);
+        try {
+            publicKeyBytes(publicKey);
+        } catch (error) {
+            security("tampered_message", p, "A hand-off request with an invalid public key");
+            throw error;
+        }
         const t = now();
+        const recent = (s.handoffRequests.get(p.userId) ?? []).filter((x) => t - x < windowMs);
+        if (recent.length >= maxHandoffRequests) {
+            s.handoffRequests.set(p.userId, recent);
+            security(
+                "handoff_flood",
+                p,
+                `More than ${maxHandoffRequests} hand-off requests within ${Math.round(windowMs / 60_000)} minutes`,
+            );
+            throw new VaultError(
+                "rate_limited",
+                "Too many requests for the password. Try again later.",
+                windowMs - (t - recent[0]),
+            );
+        }
+        recent.push(t);
+        s.handoffRequests.set(p.userId, recent);
         sweepHandoffs(t);
         for (const [rid, r] of s.handoffs) if (r.sid === p.sid) s.handoffs.delete(rid);
         if (s.handoffs.size >= MAX_HANDOFFS)
@@ -610,10 +753,14 @@ export function createVault<H>(options: VaultOptions<H>) {
             id: rid,
             sid: p.sid,
             userId: p.userId,
+            ...(p.username ? { username: p.username } : {}),
             name: p.name,
+            ...(p.ip ? { ip: p.ip } : {}),
             publicKey: publicKey as string,
             createdAt: t,
+            approval,
             answer: null,
+            declined: false,
         });
         log("handoff.requested", p);
         try {
@@ -628,31 +775,78 @@ export function createVault<H>(options: VaultOptions<H>) {
     function listHandoffs(p: Principal | null): Array<HandoffRequestForDonor> {
         requireSharer(p, "donor");
         sweepHandoffs(now());
+        // The policy may have changed since the request was made: re-read it.
+        const tier = policy();
         return [...s.handoffs.values()]
-            .filter((r) => !r.answer && r.sid !== p.sid)
-            .map((r) => ({
-                id: r.id,
-                requesterUserId: r.userId,
-                requesterName: r.name,
-                publicKey: r.publicKey,
-                expiresAt: r.createdAt + HANDOFF_TTL_MS,
-            }));
+            .filter((r) => !r.answer && !r.declined && r.sid !== p.sid)
+            .flatMap((r) => {
+                const current = approvalFor(tier, r);
+                if (current === "deny") return [];
+                return [
+                    {
+                        id: r.id,
+                        requesterUserId: r.userId,
+                        requesterName: r.name,
+                        ...(r.username ? { requesterUsername: r.username } : {}),
+                        publicKey: r.publicKey,
+                        expiresAt: r.createdAt + HANDOFF_TTL_MS,
+                        approval: current === "auto" && r.approval === "auto" ? "auto" : "manual",
+                    } satisfies HandoffRequestForDonor,
+                ];
+            });
+    }
+
+    /** An open request another login may answer or decline, or throws. */
+    function openRequestFor(p: Principal & { sid: string }, requestId: string): HandoffRequest {
+        sweepHandoffs(now());
+        const r = s.handoffs.get(requestId);
+        if (!r || r.declined) throw new VaultError("gone", "The request is no longer open");
+        if (r.sid === p.sid) {
+            security("handoff_probe", p, "A login tried to answer its own hand-off request");
+            throw new VaultError("forbidden", "A login can't hand the password to itself");
+        }
+        if (r.answer)
+            throw new VaultError("conflict", "A colleague already handed the password over");
+        return r;
     }
 
     /** A donor's sealed answer. The first one wins. */
     function answerHandoff(p: Principal | null, requestId: string, sealed: unknown): { ok: true } {
-        requireSharer(p, "donor");
-        sweepHandoffs(now());
-        const r = s.handoffs.get(requestId);
-        if (!r) throw new VaultError("gone", "The request is no longer open");
-        if (r.sid === p.sid)
-            throw new VaultError("forbidden", "A login can't hand the password to itself");
-        if (r.answer)
-            throw new VaultError("conflict", "A colleague already handed the password over");
-        const shape = checkSealedShape(sealed);
+        requireSharer(p, "donor", "A hand-off answer");
+        const r = openRequestFor(p, requestId);
+        if (approvalFor(policy(), r) === "deny") {
+            security("handoff_denied", p, "A colleague answered a request the policy denies", r);
+            throw new VaultError("forbidden", "This login may not receive the password");
+        }
+        let shape: Sealed;
+        try {
+            shape = checkSealedShape(sealed);
+        } catch (error) {
+            security("tampered_message", p, "A hand-off answer that isn't a sealed message");
+            throw error;
+        }
         r.answer = { ...shape, donorName: p.name, donorUserId: p.userId };
         log("handoff.answered", p, { subject: r.name });
         return { ok: true };
+    }
+
+    /**
+     * A donor refuses a request ("I don't know this person"): it closes for
+     * every donor, the requester sees `declined`, and staff get an alert about
+     * the requester.
+     */
+    function declineHandoff(p: Principal | null, requestId: string): { declined: true } {
+        requireSharer(p, "donor", "A hand-off decline");
+        const r = openRequestFor(p, requestId);
+        r.declined = true;
+        log("handoff.declined", p, { subject: r.name });
+        security(
+            "handoff_declined",
+            p,
+            `${p.name} (${p.username ?? `user id ${p.userId}`}) declined the request`,
+            r,
+        );
+        return { declined: true };
     }
 
     /** The requester polls its request. An answer is delivered once. */
@@ -661,7 +855,19 @@ export function createVault<H>(options: VaultOptions<H>) {
         const t = now();
         sweepHandoffs(t);
         const r = s.handoffs.get(requestId);
-        if (!r || r.sid !== p.sid) return { state: "expired" };
+        if (r && r.sid !== p.sid) {
+            security(
+                "handoff_probe",
+                p,
+                `A login polled another login's hand-off request (${r.name})`,
+            );
+            return { state: "expired" };
+        }
+        if (!r) return { state: "expired" };
+        if (r.declined) {
+            s.handoffs.delete(requestId);
+            return { state: "declined" };
+        }
         if (!r.answer) return { state: "pending", expiresAt: r.createdAt + HANDOFF_TTL_MS };
         s.handoffs.delete(requestId);
         return { state: "answered", answer: r.answer };
@@ -697,8 +903,10 @@ export function createVault<H>(options: VaultOptions<H>) {
     /** `POST /lock`: a verified session locks the vault (e.g. before a snapshot). */
     function lockBy(p: Principal | null): { locked: true } {
         requireSid(p);
-        if (!isVerified(p.sid))
+        if (!isVerified(p.sid)) {
+            security("unauthorized_action", p, "A lock request by a login without the password");
             throw new VaultError("unverified", "Only a verified login can lock the vault");
+        }
         lock(p);
         return { locked: true };
     }
@@ -735,13 +943,17 @@ export function createVault<H>(options: VaultOptions<H>) {
         requestHandoff,
         listHandoffs,
         answerHandoff,
+        declineHandoff,
         pollHandoff,
         lock,
         lockBy,
+        /** Raises a security alert from app code (e.g. the HTTP binding). */
+        security,
         /** Test support: lock and forget rate-limit counters and hooks. */
         resetForTests(): void {
             lock();
             s.failures.clear();
+            s.handoffRequests.clear();
             s.unlockHooks = [];
         },
     };

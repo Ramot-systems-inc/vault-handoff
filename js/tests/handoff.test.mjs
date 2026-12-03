@@ -77,8 +77,8 @@ test("a denied request is never answered, and the donor doesn't ask twice", asyn
     assert.equal(asked, 1);
 });
 
-test("auto mode answers without asking; the first answer wins", async (t) => {
-    const { vault, donorClient } = await setup(t);
+test("policy auto: the donor answers without asking; the first answer wins", async (t) => {
+    const { vault, donorClient } = await setup(t, { handoffPolicy: { default: "auto" } });
     const second = clientFor(vault, principal(3));
     await second.submitPassword(PASSWORD);
     const pub = await newKeyPair();
@@ -89,7 +89,7 @@ test("auto mode answers without asking; the first answer wins", async (t) => {
     await assert.rejects(second.answer(open, PASSWORD), code("conflict"));
     assert.deepEqual(await second.openRequests(), []); // answered requests leave the list
 
-    const donor = createDonor({ client: second, getPassword: () => PASSWORD, mode: "auto" });
+    const donor = createDonor({ client: second, getPassword: () => PASSWORD });
     const got = clientFor(vault, principal(4)).requestFromColleague({
         pollMs: 5,
         onRequested: () => void donor.check(),

@@ -70,6 +70,10 @@ class Principal:
     user_id: str
     name: str
     can_share: bool
+    #: The Hive username: what the shared hand-off policy matches (SPEC 8.3).
+    username: str | None = None
+    #: The client's network address, for security alerts only.
+    ip: str | None = None
 
 
 _B64U = re.compile(r"^[A-Za-z0-9_-]*$")

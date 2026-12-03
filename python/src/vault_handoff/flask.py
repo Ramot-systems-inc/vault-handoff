@@ -32,13 +32,25 @@ from .vault import Vault
 MAX_BODY_BYTES = 64 * 1024
 
 
+def default_ip() -> str | None:
+    real = request.headers.get("X-Real-IP", "").strip()
+    if real:
+        return real
+    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    return forwarded or request.remote_addr
+
+
 def create_blueprint(
     vault: Vault[Any],
     get_principal: Callable[[], Principal | None],
     *,
     url_prefix: str = "/api/vault",
     name: str = "vault_handoff",
+    get_ip: Callable[[], str | None] | None = None,
 ) -> Blueprint:
+    """``get_ip``: the client's address for security alerts. Default:
+    ``X-Real-IP``, else the first ``X-Forwarded-For`` entry, else the socket
+    peer. Override it if your proxy sets something else."""
     bp = Blueprint(
         name,
         __name__,
@@ -66,6 +78,7 @@ def create_blueprint(
             [s for s in subpath.split("/") if s],
             body,
             get_principal(),
+            (get_ip or default_ip)(),
         )
         return Response(json.dumps(payload), status=status, headers=NO_STORE_HEADERS)
 

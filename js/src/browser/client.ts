@@ -18,7 +18,7 @@ import {
     type SubmitResult,
     type VaultStatus,
 } from "../protocol.js";
-import { allowInsecureContext, newKeyPair, open, seal } from "../seal.js";
+import { allowInsecureContext, handoffCode, newKeyPair, open, seal } from "../seal.js";
 
 export type VaultClientOptions = {
     appId: string;
@@ -37,8 +37,11 @@ export type ColleagueOptions = {
     signal?: AbortSignal;
     /** How often to poll the request. Default 1000 ms. */
     pollMs?: number;
-    /** Called once the request is open (show "waiting for a colleague…"). */
-    onRequested?: (request: { id: string; expiresAt: number }) => void;
+    /**
+     * Called once the request is open: show "waiting for a colleague…" and the
+     * verification `code` the colleague's prompt shows too (SPEC section 8.5).
+     */
+    onRequested?: (request: { id: string; expiresAt: number; code: string }) => void;
 };
 
 function devDefault(): boolean {
@@ -127,7 +130,8 @@ export function createVaultClient(options: VaultClientOptions) {
     /**
      * Asks colleagues' browsers for the password and waits for one to answer.
      * Resolves with the decrypted password (not yet submitted); throws
-     * VaultError("gone") when the request expires unanswered.
+     * VaultError("gone") when the request expires unanswered, and
+     * VaultError("forbidden") when a colleague declines it.
      */
     async function requestFromColleague(
         opts: ColleagueOptions = {},
@@ -136,7 +140,7 @@ export function createVaultClient(options: VaultClientOptions) {
         const request = await call<HandoffCreated>("POST", "handoff", {
             publicKey: mine.publicKey,
         });
-        opts.onRequested?.(request);
+        opts.onRequested?.({ ...request, code: await handoffCode(mine.publicKey) });
         const ctx = handoffContext(appId, request.id, request.requesterUserId);
         for (;;) {
             await sleep(opts.pollMs ?? 1000, opts.signal);
@@ -146,6 +150,8 @@ export function createVaultClient(options: VaultClientOptions) {
             );
             if (state.state === "expired")
                 throw new VaultError("gone", "Nobody handed the password over in time");
+            if (state.state === "declined")
+                throw new VaultError("forbidden", "A colleague declined the request");
             if (state.state === "pending") continue;
             const payload = await open(mine.privateKey, mine.publicKey, ctx, state.answer);
             return {
@@ -168,6 +174,11 @@ export function createVaultClient(options: VaultClientOptions) {
         await call("PUT", `handoff/${encodeURIComponent(request.id)}`, { sealed });
     }
 
+    /** Refuses a request: it closes for everyone and staff get a security alert. */
+    async function decline(request: Pick<HandoffRequestForDonor, "id">): Promise<void> {
+        await call("POST", `handoff/${encodeURIComponent(request.id)}/decline`, {});
+    }
+
     return {
         appId,
         status,
@@ -177,5 +188,6 @@ export function createVaultClient(options: VaultClientOptions) {
         requestFromColleague,
         openRequests,
         answer,
+        decline,
     };
 }

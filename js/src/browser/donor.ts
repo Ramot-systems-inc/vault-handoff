@@ -1,21 +1,35 @@
 /*
- * The donor side of the hand-off (SPEC section 8.3): a verified tab that
- * holds the password answers colleagues' requests, after asking its user
- * (`approve`, the default) or silently (`auto`).
+ * The donor side of the hand-off (SPEC section 8.4): a verified tab that
+ * holds the password answers colleagues' requests. In `policy` mode (the
+ * default) it answers unattended only the requests the shared policy marks
+ * `auto` and asks its user about the rest; in `approve` mode it always asks.
  */
-import { VaultError, type HandoffRequestForDonor } from "../protocol.js";
+import { type HandoffRequestForDonor, VaultError } from "../protocol.js";
+import { handoffCode } from "../seal.js";
 import type { VaultClient } from "./client.js";
+
+/** A request as the approval prompt sees it: with the verification code to compare. */
+export type DonorPrompt = HandoffRequestForDonor & { code: string };
+
+/** `approve`: hand it over. `skip`: not me, leave it to others. `decline`: refuse and report it. */
+export type DonorDecision = "approve" | "skip" | "decline" | boolean;
 
 export type DonorOptions = {
     client: VaultClient;
     /** The password this tab holds (e.g. `keeper.get`), or null. */
     getPassword: () => string | null;
-    mode?: "approve" | "auto";
-    /** `approve` mode: ask the user. Resolve true to hand the password over. */
-    confirm?: (request: HandoffRequestForDonor) => Promise<boolean>;
+    mode?: "policy" | "approve";
+    /**
+     * Ask the user about a request that needs a person. Show `requesterName`
+     * and `code`, and ask the requester to read their code out. `true` means
+     * approve, `false` means skip. Without it, such requests are left to
+     * other colleagues.
+     */
+    confirm?: (request: DonorPrompt) => Promise<DonorDecision>;
     /** Poll for requests every N ms as well as on `check()`. 0 (default): only on `check()`. */
     pollMs?: number;
     onAnswered?: (request: HandoffRequestForDonor) => void;
+    onDeclined?: (request: HandoffRequestForDonor) => void;
     onError?: (error: unknown) => void;
 };
 
@@ -29,10 +43,11 @@ export function createDonor(options: DonorOptions): Donor {
     const {
         client,
         getPassword,
-        mode = "approve",
+        mode = "policy",
         confirm,
         pollMs = 0,
         onAnswered,
+        onDeclined,
         onError,
     } = options;
     if (mode === "approve" && !confirm)
@@ -41,16 +56,29 @@ export function createDonor(options: DonorOptions): Donor {
     let running: Promise<void> | null = null;
     let stopped = false;
 
+    async function decide(request: HandoffRequestForDonor): Promise<DonorDecision> {
+        if (mode === "policy" && request.approval === "auto") return "approve";
+        if (!confirm) return "skip";
+        return confirm({ ...request, code: await handoffCode(request.publicKey) });
+    }
+
     async function handle(request: HandoffRequestForDonor): Promise<void> {
         seen.add(request.id);
-        if (mode === "approve" && !(await confirm!(request))) return;
-        const password = getPassword();
-        if (!password || stopped || Date.now() > request.expiresAt) return;
+        const decision = await decide(request);
+        if (stopped || Date.now() > request.expiresAt) return;
         try {
+            if (decision === "decline") {
+                await client.decline(request);
+                onDeclined?.(request);
+                return;
+            }
+            if (decision !== "approve" && decision !== true) return;
+            const password = getPassword();
+            if (!password) return;
             await client.answer(request, password);
             onAnswered?.(request);
         } catch (e) {
-            // Another colleague was first, or the request expired meanwhile.
+            // Another colleague was first, or the request closed meanwhile.
             if (e instanceof VaultError && (e.code === "conflict" || e.code === "gone")) return;
             throw e;
         }

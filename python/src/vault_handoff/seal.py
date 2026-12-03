@@ -4,6 +4,7 @@ use, which is what keeps a recorded message undecryptable later."""
 
 from __future__ import annotations
 
+import hashlib
 import os
 from dataclasses import dataclass
 from typing import Any
@@ -60,6 +61,15 @@ def _import_public(raw: bytes) -> ec.EllipticCurvePublicKey:
         return ec.EllipticCurvePublicKey.from_encoded_point(_CURVE, raw)
     except ValueError:
         raise VaultError("invalid", "Public key is not on P-256") from None
+
+
+def handoff_code(public_key: object) -> str:
+    """The hand-off verification code (SPEC section 8.5): six digits from the
+    requester's public key, shown on both screens so people can compare."""
+    raw = public_key_bytes(public_key)
+    digest = hashlib.sha256(b"vault-handoff/v1 code\0" + raw).digest()
+    n = f"{int.from_bytes(digest[:4], 'big') % 1_000_000:06d}"
+    return f"{n[:3]} {n[3:]}"
 
 
 def check_sealed_shape(value: object) -> dict[str, str]:

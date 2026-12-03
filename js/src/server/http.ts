@@ -12,6 +12,8 @@ export type VaultHttpRequest = {
     path: ReadonlyArray<string>;
     body: unknown;
     principal: Principal | null;
+    /** The client's address (alerts only); fills principal.ip when that's unset. */
+    ip?: string;
 };
 
 export type VaultHttpResponse = { status: number; body: unknown };
@@ -26,10 +28,15 @@ function field(body: unknown, key: string): unknown {
 }
 
 async function route<H>(vault: Vault<H>, req: VaultHttpRequest): Promise<unknown> {
-    const { method, path, body, principal: p } = req;
-    const [head, rid, ...rest] = path;
-    if (rest.length) throw new VaultError("not_found", "Unknown route");
-    const key = `${method.toUpperCase()} ${head ?? ""}${rid === undefined ? "" : "/:id"}`;
+    const { method, path, body } = req;
+    const p =
+        req.principal && req.ip && !req.principal.ip
+            ? { ...req.principal, ip: req.ip }
+            : req.principal;
+    const [head, rid, action, ...rest] = path;
+    const key = rest.length
+        ? "unknown"
+        : `${method.toUpperCase()} ${head ?? ""}${rid === undefined ? "" : "/:id"}${action === undefined ? "" : `/${action}`}`;
 
     if (key !== "GET status" && !p) throw new VaultError("unauthenticated", "Log in first");
     switch (key) {
@@ -52,7 +59,14 @@ async function route<H>(vault: Vault<H>, req: VaultHttpRequest): Promise<unknown
             return vault.pollHandoff(p, rid!);
         case "PUT handoff/:id":
             return vault.answerHandoff(p, rid!, field(body, "sealed"));
+        case "POST handoff/:id/decline":
+            return vault.declineHandoff(p, rid!);
         default:
+            vault.security(
+                "unknown_route",
+                p,
+                `No vault route ${method.toUpperCase()} /${path.join("/")}`,
+            );
             throw new VaultError("not_found", "Unknown route");
     }
 }

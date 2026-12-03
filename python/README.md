@@ -69,6 +69,7 @@ def current_principal():
         user_id=current_user.id,
         name=current_user.name,
         can_share=current_user.is_staff,
+        username=current_user.username,  # what the hand-off policy matches
     )
 
 
@@ -82,6 +83,12 @@ package's `@ramot-systems-inc/vault-handoff/browser`).
 In request handlers, `vault.require_handle()` returns the open store, or raises
 `VaultError("locked")`. `vault.is_verified(sid)` tells whether this login has
 entered (or received) the password since the last unlock.
+
+The hand-off policy and security alerts are configured from the environment,
+the same way for every app (see the repository README): `Vault(...,
+handoff_policy=..., alerts=...)` overrides them, and `alerts=False` turns
+alerts off. Alerts go out on a background thread. Behind a proxy that doesn't
+set `X-Real-IP` or `X-Forwarded-For`, pass `create_blueprint(..., get_ip=...)`.
 
 ## Run one process
 

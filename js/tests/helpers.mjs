@@ -77,7 +77,14 @@ export function fakeStorage(dir) {
 }
 
 export function principal(n, extra = {}) {
-    return { sid: `sid-${n}`, userId: `user-${n}`, name: `User ${n}`, canShare: true, ...extra };
+    return {
+        sid: `sid-${n}`,
+        userId: `user-${n}`,
+        username: `staff${n}`,
+        name: `User ${n}`,
+        canShare: true,
+        ...extra,
+    };
 }
 
 export function clock(start = 1_800_000_000_000) {
@@ -89,6 +96,7 @@ export function makeVault(t, opts = {}) {
     const dir = opts.dataDir ?? tempDir(t);
     const storage = opts.storage ?? fakeStorage(dir);
     const events = [];
+    const alerts = [];
     const vault = createVault({
         appId: "test-app",
         dataDir: dir,
@@ -98,10 +106,12 @@ export function makeVault(t, opts = {}) {
         allowCreate: true,
         lockOnSignals: false,
         audit: (e) => events.push(e),
+        alerts: (e) => alerts.push(e),
+        env: {},
         ...opts,
     });
     t?.after(() => vault.resetForTests());
-    return { vault, dir, storage, events };
+    return { vault, dir, storage, events, alerts };
 }
 
 /**

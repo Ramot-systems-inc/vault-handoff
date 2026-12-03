@@ -81,11 +81,58 @@ const client = createVaultClient({ appId: "myapp" });
 const keeper = createMemoryKeeper({ appId: "myapp", userId });
 if ((await autoVerify(client, keeper)) === "needs_password") {
     // Show your unlock screen: client.submitPassword(pw), or
-    // client.requestFromColleague() → { password, donorName }.
+    // client.requestFromColleague({ onRequested: ({ code }) => show(code) })
+    //   → { password, donorName }. Hide that button when
+    //   (await client.status()).handoffApproval === "deny".
 }
+
+// In verified tabs: answer colleagues. `auto` requests (per the shared
+// policy) go through unattended; the rest ask this user.
+const donor = createDonor({
+    client,
+    getPassword: () => keeper.get(),
+    confirm: async ({ requesterName, code }) =>
+        askUser(`${requesterName} asks for the DB password (code ${code})`), // "approve" | "skip" | "decline"
+});
 ```
 
 Flask: see [python/README.md](python/README.md).
+
+## Shared configuration (every app)
+
+Each app reads the same settings, so Madash, DAPI and the rest behave alike.
+Pass `username` (the Hive username) in the principal.
+
+**Who gets the password from a colleague** (SPEC section 8.3).
+`VAULT_HANDOFF_POLICY=/etc/ramot/vault-handoff-policy.json`:
+
+```json
+{
+  "default": "manual",
+  "auto": ["dana", "id:1234"],
+  "deny": ["mallory"]
+}
+```
+
+`auto`: a colleague's browser hands the password over without asking.
+`manual` (the default for everyone): a colleague must click approve. `deny`:
+never (the login must type it). The file is re-read when it changes; if it
+breaks, nobody is `auto` until it's fixed.
+
+**Security alerts** (SPEC section 10): on by default. Guessing the password
+over the network, tampered or replayed messages, banned logins asking for the
+password, declined or flooding requests, and probing the vault API post to
+Mattermost:
+
+| Variable | |
+|---|---|
+| `VAULT_HANDOFF_ALERT_WEBHOOK` | a Mattermost incoming-webhook URL, or: |
+| `MATTERMOST_URL`, `MATTERMOST_ACCESS_TOKEN` | a bot, posting to |
+| `VAULT_HANDOFF_ALERT_CHANNEL` | a channel URL or id (default: `TWEET_CHANNEL_URL`) |
+| `VAULT_HANDOFF_ALERTS=off` | opt out |
+
+Apps can pass `alerts:` sinks instead, including `peekabooAlerts(...)` to tweet
+through Peek-a-Boo like Bluz. Alerts are throttled and never slow a request.
 
 ## Development
 

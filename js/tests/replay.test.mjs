@@ -42,7 +42,7 @@ function assertNoLeak(haystack, where) {
 
 test("a recorded generation plus a disk snapshot can't unlock the vault", async (t) => {
     const wire = [];
-    const { vault, dir } = makeVault(t);
+    const { vault, dir } = makeVault(t, { handoffPolicy: { default: "auto" } });
     const clientFor = (p) =>
         createVaultClient({
             appId: "test-app",
@@ -55,7 +55,7 @@ test("a recorded generation plus a disk snapshot can't unlock the vault", async 
     // --- a generation's life, all recorded -------------------------------------------------
     await c1.submitPassword(PASSWORD, { create: true }); // the first login chooses it
     await c2.submitPassword(PASSWORD); // a colleague types it
-    const donor = createDonor({ client: c1, getPassword: () => PASSWORD, mode: "auto" });
+    const donor = createDonor({ client: c1, getPassword: () => PASSWORD });
     const handed = await c3.requestFromColleague({
         pollMs: 5,
         onRequested: () => void donor.check(),
@@ -69,7 +69,7 @@ test("a recorded generation plus a disk snapshot can't unlock the vault", async 
     await c1.submitPassword(PASSWORD);
     await c1.changePassword(PASSWORD, NEW_PASSWORD); // a password change
     await c2.submitPassword(NEW_PASSWORD);
-    const donor2 = createDonor({ client: c2, getPassword: () => NEW_PASSWORD, mode: "auto" });
+    const donor2 = createDonor({ client: c2, getPassword: () => NEW_PASSWORD });
     const handed2 = await clientFor(principal(4)).requestFromColleague({
         pollMs: 5,
         onRequested: () => void donor2.check(),
@@ -100,7 +100,7 @@ test("a recorded generation plus a disk snapshot can't unlock the vault", async 
         for (const f of files) assertNoLeak(readFileSync(path.join(snapshot, f), "latin1"), f);
 
         // --- boot the snapshot and replay everything --------------------------------------------
-        const { vault: booted } = makeVault(t, { dataDir: snapshot });
+        const { vault: booted, alerts } = makeVault(t, { dataDir: snapshot });
         assert.equal(booted.status(u1).vault, "locked");
         for (const w of wire) {
             const result = await handleVaultRequest(booted, {
@@ -127,6 +127,8 @@ test("a recorded generation plus a disk snapshot can't unlock the vault", async 
             assert.equal(s.verified, false);
         }
         assert.equal(booted.handle(), null);
+        // …and the replay is loud: staff hear about it.
+        assert.ok(alerts.some((a) => a.kind === "challenge_misuse"));
         booted.resetForTests();
     }
 });

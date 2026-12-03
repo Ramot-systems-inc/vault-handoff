@@ -8,14 +8,20 @@ import type { VaultClient } from "./client.js";
 import type { MemoryKeeper } from "./keeper.js";
 
 export * from "../protocol.js";
-export { allowInsecureContext } from "../seal.js";
+export { allowInsecureContext, handoffCode } from "../seal.js";
 export {
     createVaultClient,
     type ColleagueOptions,
     type VaultClient,
     type VaultClientOptions,
 } from "./client.js";
-export { createDonor, type Donor, type DonorOptions } from "./donor.js";
+export {
+    createDonor,
+    type Donor,
+    type DonorDecision,
+    type DonorOptions,
+    type DonorPrompt,
+} from "./donor.js";
 export { createMemoryKeeper, type MemoryKeeper } from "./keeper.js";
 
 export type AutoVerifyResult = "verified" | "needs_password" | "not_initialized" | "needs_refresh";

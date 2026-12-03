@@ -17,10 +17,16 @@ export type RouteContext = { params: Promise<{ op?: Array<string> }> | { op?: Ar
 export type VaultRouteOptions = {
     /** Resolves the caller from the request (cookie session, etc.). Null when not logged in. */
     getPrincipal: (request: Request) => Principal | null | Promise<Principal | null>;
+    /**
+     * The client's address, for security alerts. Default: `X-Real-IP`, else the
+     * first `X-Forwarded-For` entry (what the app's nginx sets).
+     */
+    getIp?: (request: Request) => string | undefined;
 };
 
 const MAX_BODY_BYTES = 64 * 1024;
 
+/** The parsed body; null for one too large or not JSON (the vault treats it as tampering). */
 async function readBody(request: Request): Promise<unknown> {
     if (request.method === "GET" || request.method === "HEAD") return undefined;
     const text = await request.text();
@@ -33,14 +39,22 @@ async function readBody(request: Request): Promise<unknown> {
     }
 }
 
+export function defaultIp(request: Request): string | undefined {
+    const real = request.headers.get("x-real-ip")?.trim();
+    if (real) return real;
+    return request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || undefined;
+}
+
 export function createVaultRouteHandlers<H>(vault: Vault<H>, options: VaultRouteOptions) {
     const handler = async (request: Request, ctx: RouteContext): Promise<Response> => {
         const params = await ctx.params;
+        const ip = (options.getIp ?? defaultIp)(request);
         const result = await handleVaultRequest(vault, {
             method: request.method,
             path: params.op ?? [],
             body: await readBody(request),
             principal: await options.getPrincipal(request),
+            ...(ip ? { ip } : {}),
         });
         return new Response(JSON.stringify(result.body), {
             status: result.status,
