@@ -1,0 +1,79 @@
+{
+    "name": "@ramot-systems-inc/vault-handoff",
+    "version": "0.1.0",
+    "description": "Password-unlocked server vault with forward-secret, end-to-end encrypted password hand-off between logged-in browsers",
+    "license": "MIT",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/Ramot-systems-inc/vault-handoff.git",
+        "directory": "js"
+    },
+    "homepage": "https://github.com/Ramot-systems-inc/vault-handoff#readme",
+    "keywords": [
+        "vault",
+        "sqlcipher",
+        "ecies",
+        "webcrypto",
+        "end-to-end-encryption",
+        "forward-secrecy",
+        "nextjs"
+    ],
+    "publishConfig": {
+        "access": "public",
+        "provenance": true
+    },
+    "type": "module",
+    "sideEffects": false,
+    "engines": {
+        "node": ">=20"
+    },
+    "main": "./dist/protocol.js",
+    "types": "./dist/protocol.d.ts",
+    "exports": {
+        ".": {
+            "types": "./dist/protocol.d.ts",
+            "default": "./dist/protocol.js"
+        },
+        "./seal": {
+            "types": "./dist/seal.d.ts",
+            "default": "./dist/seal.js"
+        },
+        "./server": {
+            "types": "./dist/server/index.d.ts",
+            "default": "./dist/server/index.js"
+        },
+        "./browser": {
+            "types": "./dist/browser/index.d.ts",
+            "default": "./dist/browser/index.js"
+        },
+        "./next": {
+            "types": "./dist/next.d.ts",
+            "default": "./dist/next.js"
+        }
+    },
+    "files": [
+        "dist",
+        "!dist/**/*.tsbuildinfo"
+    ],
+    "scripts": {
+        "build": "tsc -p tsconfig.json",
+        "bundle": "esbuild src/browser/index.ts --bundle --format=esm --target=es2022 --outfile=../python/src/vault_handoff/static/vault-handoff.browser.mjs",
+        "vectors": "npm run build && node scripts/make-vectors.mjs",
+        "test": "npm run build && node --test \"tests/*.test.mjs\"",
+        "lint": "tsc -p tsconfig.json --noEmit && eslint . && prettier --check .",
+        "format": "prettier --write . && eslint --fix .",
+        "clean": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\""
+    },
+    "devDependencies": {
+        "@eslint/js": "^9.39.0",
+        "@types/node": "^20",
+        "esbuild": "^0.27.0",
+        "eslint": "^9.39.0",
+        "prettier": "^3.6.0",
+        "typescript": "^5.9.0",
+        "typescript-eslint": "^8.46.0"
+    },
+    "allowScripts": {
+        "esbuild@0.27.7": true
+    }
+}

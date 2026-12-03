@@ -1,2 +1,102 @@
 # vault-handoff
-Password-unlocked server vault with forward-secret, end-to-end encrypted password hand-off between logged-in browsers. Node/Next.js and Python/Flask.
+
+A password-unlocked server vault, with forward-secret, end-to-end encrypted
+password hand-off between logged-in browsers. For Node/Next.js and
+Python/Flask (WSGI) apps.
+
+The app's data sits in a store (for example SQLCipher) encrypted under keys
+derived from **one shared DB password**. Nothing ever writes that password
+down: the server starts **locked** after every restart. A logged-in user either
+types the password, or gets it from a colleague whose browser already holds it.
+That colleague's browser seals it end to end to the requester's browser, and the
+server only relays it.
+
+| Package | For |
+| --- | --- |
+| [`@ramot-systems-inc/vault-handoff`](js/) (npm) | Browser client, Node server, Next.js route handlers |
+| [`vault-handoff`](python/) (PyPI) | Python server, Flask blueprint (it ships the browser client) |
+
+Both implement [SPEC.md](SPEC.md). They are checked against the same
+cross-language [test vectors](vectors/v1.json), so a Python server works with
+the npm browser client and the other way round.
+
+## What it protects against
+
+**The threat model** is an attacker who records all traffic today and, months
+later, after the generation of servers is torn down, gets a disk snapshot of a
+vault server (TLS private keys included), boots it, and replays or decrypts
+the recordings. As long as nobody who knows that generation's password, or
+holds an open verified session, is online, the attacker learns nothing and
+the vault stays locked:
+
+- Every message that carries the password is sealed (ECIES: P-256 ECDH,
+  HKDF-SHA256, AES-256-GCM) to an ephemeral key that only ever exists in RAM.
+  The server's key is a single-use challenge that expires after 60 s. During a
+  hand-off it's the requester's browser's key. Breaking TLS later doesn't help.
+- Replays fail: a challenge is bound to its session and purpose, and is
+  consumed before decryption. A booted snapshot never issued it.
+- On disk there's only a scrypt verifier, a KDF salt, and the encrypted store.
+
+**Out of scope:** a compromised *running* server, an active man-in-the-middle
+while the system is live (TLS covers that), and weak passwords (offline
+guessing against the verifier). See [SPEC.md section 2](SPEC.md) for the full
+model and the acceptance test that checks it (`js/tests/replay.test.mjs`,
+`python/tests/test_handoff_replay.py`).
+
+## Deployment conditions
+
+- **Choose a new, long passphrase for every generation.**
+- **Keep RAM out of snapshots.** Turn swap off (or encrypt it), and disable
+  hibernation. The vault locks and zeroes its keys on `SIGTERM`/`SIGINT`, and
+  `POST <prefix>/lock` locks it on demand.
+- **Run one server process per data dir.** State lives in memory. Python:
+  `gunicorn -w 1 --threads N`. Node: a single Next.js server.
+- **Browsers need a secure context** (HTTPS or `localhost`) for WebCrypto. In
+  development (`NODE_ENV !== "production"`), the client allows insecure
+  contexts.
+
+## Quick start
+
+Next.js (`app/api/vault/[...op]/route.ts`):
+
+```ts
+import { createVault } from "@ramot-systems-inc/vault-handoff/server";
+import { createVaultRouteHandlers } from "@ramot-systems-inc/vault-handoff/next";
+
+const vault = createVault({ appId: "myapp", dataDir: "data", storage, subkeys: { db: "myapp-db" } });
+export const { GET, POST, PUT } = createVaultRouteHandlers(vault, { getPrincipal });
+```
+
+Browser:
+
+```ts
+import {
+    autoVerify,
+    createDonor,
+    createMemoryKeeper,
+    createVaultClient,
+} from "@ramot-systems-inc/vault-handoff/browser";
+
+const client = createVaultClient({ appId: "myapp" });
+const keeper = createMemoryKeeper({ appId: "myapp", userId });
+if ((await autoVerify(client, keeper)) === "needs_password") {
+    // Show your unlock screen: client.submitPassword(pw), or
+    // client.requestFromColleague() → { password, donorName }.
+}
+```
+
+Flask: see [python/README.md](python/README.md).
+
+## Development
+
+```bash
+cd js && npm ci && npm run lint && npm test && npm run bundle
+cd python && pip install -e ".[test,lint]" && python -m ruff check . && python -m ruff format --check . && pytest
+```
+
+`npm run vectors` regenerates `vectors/v1.json`. `npm run bundle` rebuilds the
+browser client that the Python package ships; CI fails if it's stale.
+
+## License
+
+MIT

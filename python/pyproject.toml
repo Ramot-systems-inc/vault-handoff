@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vault-handoff"
+version = "0.1.0"
+description = "Password-unlocked server vault with forward-secret, end-to-end encrypted password hand-off between logged-in browsers (Flask/WSGI)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "Ramot Systems Inc." }]
+keywords = ["vault", "sqlcipher", "ecies", "end-to-end-encryption", "forward-secrecy", "flask"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: Flask",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security :: Cryptography",
+]
+dependencies = ["cryptography>=42"]
+
+[project.optional-dependencies]
+flask = ["flask>=3.0"]
+test = ["pytest>=8", "flask>=3.0"]
+# The org-wide ruff pin (see ruff.toml): CI and local lint use exactly this.
+lint = ["ruff==0.16.9"]
+
+[project.urls]
+Homepage = "https://github.com/Ramot-systems-inc/vault-handoff"
+Specification = "https://github.com/Ramot-systems-inc/vault-handoff/blob/main/SPEC.md"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vault_handoff"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/vault_handoff", "tests", "README.md", "LICENSE"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
