@@ -30,6 +30,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from . import kdf as _kdf
 from .alerts import Alerter, AlertsOption
+from .attestation import HiveAttestation, hive_attestor_from
 from .kdf import DEFAULT_KDF, KdfParams, KeyFile
 from .policy import HandoffPolicySource, approval_for, approval_of, policy_getter
 from .protocol import (
@@ -99,6 +100,7 @@ class _Handoff:
     approval: str = "manual"
     username: str | None = None
     ip: str | None = None
+    attestation: str | None = None
     answer: dict[str, str] | None = None
     declined: bool = False
 
@@ -189,11 +191,14 @@ class Vault(Generic[H]):
         alerts: AlertsOption | None = None,
         max_handoff_requests: int = 10,
         env: Mapping[str, str] | None = None,
+        hive_attestation: HiveAttestation | bool | None = None,
     ) -> None:
         """``handoff_policy``: who may get the password unattended (SPEC 8.3);
         default: the file ``VAULT_HANDOFF_POLICY`` names, else everyone manual.
         ``alerts``: where security alerts go (SPEC 10); default: from the
-        environment; ``False`` turns them off."""
+        environment; ``False`` turns them off. ``hive_attestation``: require
+        Hive to attest each requester's key (SPEC 8.7); default: on when
+        ``VAULT_HANDOFF_HIVE_URL`` is set; ``False`` turns it off."""
         if not re.fullmatch(r"[\x21-\x7e]{1,64}", app_id):
             raise ValueError("app_id must be 1-64 printable ASCII characters")
         if not subkeys:
@@ -213,6 +218,15 @@ class Vault(Generic[H]):
         self._policy = policy_getter(handoff_policy, env)
         self._max_handoff_requests = max_handoff_requests
         self._alert = Alerter(app_id, alerts, now, env)
+        self._hive = hive_attestor_from(
+            hive_attestation,
+            app_id=app_id,
+            env=os.environ if env is None else env,
+            now=now,
+            refused=lambda who, detail: self.security(
+                "attestation_failed", who, detail
+            ),
+        )
         self._dir = Path(data_dir).resolve()
         self._key_path = self._dir / key_file
         stem = key_file.removesuffix(".json")
@@ -722,6 +736,16 @@ class Vault(Generic[H]):
                 )
             recent.append(t)
             self._s.handoff_requests[p.user_id] = recent
+        # Outside the mutex: Hive may take a moment.
+        attestation = self._hive.attest(p, str(public_key)) if self._hive else None
+        with self._mutex:
+            if self._s.handle is None:
+                raise VaultError(
+                    "locked", "The vault is locked: nobody can hand the password over"
+                )
+            if self.is_verified(p.sid):
+                raise VaultError("conflict", "This login is already verified")
+            t = self._now()
             self._sweep_handoffs(t)
             for rid in [rid for rid, r in self._s.handoffs.items() if r.sid == p.sid]:
                 del self._s.handoffs[rid]
@@ -740,6 +764,7 @@ class Vault(Generic[H]):
                 approval=approval,
                 username=p.username,
                 ip=p.ip,
+                attestation=attestation,
             )
         self._log("handoff.requested", p)
         if self._nudge:
@@ -779,6 +804,8 @@ class Vault(Generic[H]):
                 item["approval"] = (
                     "auto" if current == "auto" and r.approval == "auto" else "manual"
                 )
+                if r.attestation:
+                    item["requesterAttestation"] = r.attestation
                 out.append(item)
         return out
 

@@ -100,13 +100,16 @@ test("policy auto: the donor answers without asking; the first answer wins", asy
 test("the relay's rules: donors must be verified sharers, never the requester itself", async (t) => {
     const { vault } = await setup(t);
     const pub = (await newKeyPair()).publicKey;
-    assert.throws(
-        () => vault.requestHandoff(principal(2, { canShare: false }), pub),
+    await assert.rejects(
+        async () => vault.requestHandoff(principal(2, { canShare: false }), pub),
         code("forbidden"),
     );
-    assert.throws(() => vault.requestHandoff(principal(1), pub), code("conflict")); // already verified
-    assert.throws(() => vault.requestHandoff(principal(2), "not-a-key"), code("invalid"));
-    const r = vault.requestHandoff(principal(2), pub);
+    await assert.rejects(async () => vault.requestHandoff(principal(1), pub), code("conflict")); // already verified
+    await assert.rejects(
+        async () => vault.requestHandoff(principal(2), "not-a-key"),
+        code("invalid"),
+    );
+    const r = await vault.requestHandoff(principal(2), pub);
     assert.equal(r.requesterUserId, "user-2");
     assert.throws(() => vault.listHandoffs(principal(3)), code("unverified"));
     const sealed = await seal(pub, handoffContext("test-app", r.id, "user-2"), {
@@ -128,15 +131,15 @@ test("the relay's rules: donors must be verified sharers, never the requester it
 test("a locked vault has nobody to hand over; locking drops open requests", async (t) => {
     const { vault } = await setup(t);
     const pub = (await newKeyPair()).publicKey;
-    const r = vault.requestHandoff(principal(2), pub);
+    const r = await vault.requestHandoff(principal(2), pub);
     vault.lock();
-    assert.throws(() => vault.requestHandoff(principal(2), pub), code("locked"));
+    await assert.rejects(async () => vault.requestHandoff(principal(2), pub), code("locked"));
     assert.deepEqual(vault.pollHandoff(principal(2), r.id), { state: "expired" });
 });
 
 test("a request disappears once its login verifies by typing", async (t) => {
     const { vault, donorClient } = await setup(t);
-    vault.requestHandoff(principal(2), (await newKeyPair()).publicKey);
+    await vault.requestHandoff(principal(2), (await newKeyPair()).publicKey);
     assert.equal((await donorClient.openRequests()).length, 1);
     await clientFor(vault, principal(2)).submitPassword(PASSWORD);
     assert.equal((await donorClient.openRequests()).length, 0);
@@ -145,7 +148,7 @@ test("a request disappears once its login verifies by typing", async (t) => {
 test("nudge fires on every request", async (t) => {
     let nudges = 0;
     const { vault } = await setup(t, { nudge: () => nudges++ });
-    vault.requestHandoff(principal(2), (await newKeyPair()).publicKey);
+    await vault.requestHandoff(principal(2), (await newKeyPair()).publicKey);
     assert.equal(nudges, 1);
 });
 

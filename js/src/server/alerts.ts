@@ -18,7 +18,8 @@ export type SecurityEventKind =
     | "handoff_flood"
     | "handoff_probe"
     | "unauthorized_action"
-    | "unknown_route";
+    | "unknown_route"
+    | "attestation_failed";
 
 export type SecurityEvent = {
     kind: SecurityEventKind;
@@ -82,6 +83,11 @@ export const SECURITY_EVENT_TEXT: Readonly<
     unknown_route: {
         title: "Vault API probing",
         description: "A request to a vault API route that doesn't exist.",
+    },
+    attestation_failed: {
+        title: "Hive didn't vouch for a requester",
+        description:
+            "Hive refused to attest the key of a login asking for the DB password, or its attestation didn't check out.",
     },
 };
 

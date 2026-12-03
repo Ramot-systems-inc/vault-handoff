@@ -70,6 +70,7 @@ def current_principal():
         name=current_user.name,
         can_share=current_user.is_staff,
         username=current_user.username,  # what the hand-off policy matches
+        hive_token=session.get("hive_token"),  # only with Hive key attestation
     )
 
 

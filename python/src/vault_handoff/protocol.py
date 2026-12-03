@@ -6,7 +6,7 @@ from __future__ import annotations
 import base64
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 PROTOCOL = "vault-handoff/v1"
@@ -35,6 +35,7 @@ HTTP_STATUS: dict[str, int] = {
     "gone": 410,
     "locked": 423,
     "rate_limited": 429,
+    "unavailable": 503,
 }
 
 
@@ -74,6 +75,9 @@ class Principal:
     username: str | None = None
     #: The client's network address, for security alerts only.
     ip: str | None = None
+    #: The user's Hive API token, for Hive key attestations (SPEC 8.7). Sent
+    #: only to Hive, never logged.
+    hive_token: str | None = field(default=None, repr=False)
 
 
 _B64U = re.compile(r"^[A-Za-z0-9_-]*$")

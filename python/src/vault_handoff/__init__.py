@@ -15,6 +15,11 @@ from .alerts import (
     mattermost_webhook_alerts,
     peekaboo_alerts,
 )
+from .attestation import (
+    AttestationError,
+    HiveAttestation,
+    verify_key_attestation,
+)
 from .http import NO_STORE_HEADERS, handle_request
 from .kdf import DEFAULT_KDF, KdfParams, check_verifier, derive_keys, make_verifier
 from .policy import DEFAULT_POLICY, HandoffPolicy, approval_for, parse_handoff_policy
@@ -28,8 +33,10 @@ __all__ = [
     "NO_STORE_HEADERS",
     "SECURITY_EVENT_TEXT",
     "AlertSink",
+    "AttestationError",
     "AuditEvent",
     "HandoffPolicy",
+    "HiveAttestation",
     "KdfParams",
     "Principal",
     "SecurityEvent",
@@ -50,6 +57,7 @@ __all__ = [
     "mattermost_webhook_alerts",
     "parse_handoff_policy",
     "peekaboo_alerts",
+    "verify_key_attestation",
 ]
 
 __version__ = "0.1.0"
