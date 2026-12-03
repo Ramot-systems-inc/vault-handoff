@@ -146,6 +146,9 @@ has no Hive token, so it gets nothing.
 | `VAULT_HANDOFF_HIVE_URL` | Hive's SSO issuer, e.g. `https://hive.example/api/core/sso` (turns it on) |
 | `VAULT_HANDOFF_HIVE_MIN_CLEARANCE` | lowest clearance that may receive the password (default 3, Segel) |
 
+On sb90 deployments, setup derives `VAULT_HANDOFF_HIVE_URL` from the Hive URL: call
+deploy-py's `w.hive_attestation(hive_url)` in the app's `setup.py`.
+
 Put the user's Hive token in the principal: `hiveToken: session.accessToken`
 (NextAuth) or `hive_token=...` (Flask). Donor browsers can check the
 attestation themselves: `createDonor({ ..., hive: { issuer } })`. This doesn't
