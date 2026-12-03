@@ -1,7 +1,10 @@
-# Dormant until the npm org and PyPI project exist (trusted publishing, no tokens):
-#   npm:  @ramot-systems-inc, trusted publisher = this repo + release.yml
-#   PyPI: vault-handoff, trusted publisher = this repo + release.yml, environment "pypi"
-# Then publish by pushing a tag v<version> matching js/package.json and python/pyproject.toml.
+# Trusted publishing (OIDC), no tokens. One-time setup:
+#   npm:  package @ramot-systems-inc/vault-handoff > Settings > Trusted publishing:
+#         GitHub Actions, Ramot-systems-inc/vault-handoff, workflow release.yml.
+#         npm only offers this once the package exists, so 0.1.0 is published by hand.
+#   PyPI: (pending) trusted publisher for vault-handoff: Ramot-systems-inc/vault-handoff,
+#         workflow release.yml, environment "pypi".
+# Release by pushing a tag v<version> matching js/package.json and python/pyproject.toml.
 name: Release
 
 on:
@@ -26,6 +29,8 @@ jobs:
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm >= 11.5.1; Node 22 ships npm 10.
+      - run: npm install -g npm@11
       - run: npm ci
       - run: npm test
       - name: Tag matches the package version
