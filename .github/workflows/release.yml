@@ -1,6 +1,6 @@
 # Trusted publishing (OIDC), no tokens. Configured once:
 #   npm:  `npm trust github @ramot-systems-inc/vault-handoff --file release.yml
-#         --repo Ramot-systems-inc/vault-handoff` (npm needs the package to exist,
+#         --repo Ramot-systems-inc/vault-handoff --allow-publish` (npm needs the package to exist,
 #         so 0.1.0 was published by hand; this job skips versions already on npm).
 #   PyPI: trusted publisher for vault-handoff: Ramot-systems-inc/vault-handoff,
 #         workflow release.yml, environment "pypi".
