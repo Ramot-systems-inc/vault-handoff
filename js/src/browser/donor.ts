@@ -3,7 +3,15 @@
  * holds the password answers colleagues' requests. In `policy` mode (the
  * default) it answers unattended only the requests the shared policy marks
  * `auto` and asks its user about the rest; in `approve` mode it always asks.
+ * With `hive` set, it first checks Hive's attestation of the requester's key
+ * itself (SPEC section 8.7).
  */
+import {
+    AttestationError,
+    createJwksCache,
+    type FetchJson,
+    verifyKeyAttestation,
+} from "../attestation.js";
 import { type HandoffRequestForDonor, VaultError } from "../protocol.js";
 import { handoffCode } from "../seal.js";
 import type { VaultClient } from "./client.js";
@@ -31,6 +39,22 @@ export type DonorOptions = {
     onAnswered?: (request: HandoffRequestForDonor) => void;
     onDeclined?: (request: HandoffRequestForDonor) => void;
     onError?: (error: unknown) => void;
+    /**
+     * Check Hive's attestation of each request (SPEC section 8.7) before
+     * prompting or answering. Requests without a valid one are skipped and
+     * reported to `onError` as an AttestationError. Use with a vault that has
+     * Hive attestation on.
+     */
+    hive?: {
+        /** Hive's SSO issuer, e.g. `https://hive.example/api/core/sso`. */
+        issuer: string;
+        /** Default 3 (Segel). */
+        minClearance?: number;
+        /** Fetches Hive's JWKS (Hive allows any origin). Default `fetch`. */
+        fetchJson?: FetchJson;
+        /** Clock for expiry checks (tests). Default `Date.now`. */
+        now?: () => number;
+    };
 };
 
 export type Donor = {
@@ -49,10 +73,37 @@ export function createDonor(options: DonorOptions): Donor {
         onAnswered,
         onDeclined,
         onError,
+        hive,
     } = options;
     if (mode === "approve" && !confirm)
         throw new Error('vault-handoff: mode "approve" needs a confirm callback');
+    const getKey = hive ? createJwksCache(hive.issuer, hive.fetchJson, hive.now) : null;
     const seen = new Set<string>();
+
+    /** Hive vouches for this requester's key; otherwise the request is left alone. */
+    async function attested(request: HandoffRequestForDonor): Promise<boolean> {
+        if (!hive || !getKey) return true;
+        try {
+            if (!request.requesterUsername)
+                throw new AttestationError("The request names no Hive username");
+            await verifyKeyAttestation(
+                request.requesterAttestation,
+                {
+                    issuer: hive.issuer,
+                    audience: client.appId,
+                    publicKey: request.publicKey,
+                    username: request.requesterUsername,
+                    ...(hive.minClearance === undefined ? {} : { minClearance: hive.minClearance }),
+                    ...(hive.now ? { now: hive.now } : {}),
+                },
+                getKey,
+            );
+            return true;
+        } catch (e) {
+            onError?.(e);
+            return false;
+        }
+    }
     let running: Promise<void> | null = null;
     let stopped = false;
 
@@ -64,6 +115,7 @@ export function createDonor(options: DonorOptions): Donor {
 
     async function handle(request: HandoffRequestForDonor): Promise<void> {
         seen.add(request.id);
+        if (!(await attested(request))) return;
         const decision = await decide(request);
         if (stopped || Date.now() > request.expiresAt) return;
         try {

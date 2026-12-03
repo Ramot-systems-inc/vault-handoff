@@ -17,6 +17,15 @@ export {
     type SecurityEventKind,
 } from "./alerts.js";
 export {
+    AttestationError,
+    ATTESTATION_TYPE,
+    createJwksCache,
+    verifyKeyAttestation,
+    type AttestationExpectations,
+    type HiveAttestationClaims,
+} from "../attestation.js";
+export { type HiveAttestationOption, type HiveAttestationOptions } from "./hive.js";
+export {
     approvalFor,
     DEFAULT_POLICY,
     parseHandoffPolicy,

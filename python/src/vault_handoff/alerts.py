@@ -40,6 +40,7 @@ SecurityEventKind = Literal[
     "handoff_probe",
     "unauthorized_action",
     "unknown_route",
+    "attestation_failed",
 ]
 
 
@@ -116,6 +117,13 @@ SECURITY_EVENT_TEXT: dict[str, tuple[str, str]] = {
     "unknown_route": (
         "Vault API probing",
         "A request to a vault API route that doesn't exist.",
+    ),
+    "attestation_failed": (
+        "Hive didn't vouch for a requester",
+        (
+            "Hive refused to attest the key of a login asking for the DB password, "
+            "or its attestation didn't check out."
+        ),
     ),
 }
 

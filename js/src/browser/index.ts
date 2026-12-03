@@ -8,6 +8,13 @@ import type { VaultClient } from "./client.js";
 import type { MemoryKeeper } from "./keeper.js";
 
 export * from "../protocol.js";
+export {
+    AttestationError,
+    createJwksCache,
+    verifyKeyAttestation,
+    type AttestationExpectations,
+    type HiveAttestationClaims,
+} from "../attestation.js";
 export { allowInsecureContext, handoffCode } from "../seal.js";
 export {
     createVaultClient,

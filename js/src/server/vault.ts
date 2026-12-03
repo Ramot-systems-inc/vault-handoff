@@ -35,6 +35,7 @@ import {
 } from "../protocol.js";
 import { checkSealedShape, newKeyPair, open, publicKeyBytes } from "../seal.js";
 import { type AlertsOption, createAlerter, type SecurityEventKind } from "./alerts.js";
+import { type HiveAttestationOption, hiveAttestorFrom } from "./hive.js";
 import { approvalFor, type HandoffPolicySource, policyGetter } from "./policy.js";
 import {
     checkVerifier,
@@ -141,6 +142,11 @@ export type VaultOptions<H> = {
      * (`alertsFromEnv`). `false` turns them off; events are still logged.
      */
     alerts?: AlertsOption;
+    /**
+     * Require Hive to attest each requester's key (SPEC section 8.7). Default:
+     * on when `VAULT_HANDOFF_HIVE_URL` is set. `false` turns it off.
+     */
+    hiveAttestation?: HiveAttestationOption;
     /** Hand-off requests one user may make per rate-limit window. Default 10. */
     maxHandoffRequests?: number;
     now?: () => number;
@@ -166,6 +172,7 @@ type HandoffRequest = {
     publicKey: string;
     createdAt: number;
     approval: "auto" | "manual";
+    attestation?: string;
     answer: (Sealed & { donorName: string; donorUserId: string }) | null;
     declined: boolean;
 };
@@ -244,6 +251,12 @@ export function createVault<H>(options: VaultOptions<H>) {
     const policy = policyGetter(options.handoffPolicy, env);
     const maxHandoffRequests = options.maxHandoffRequests ?? 10;
     const alert = createAlerter(appId, options.alerts, now, env);
+    const hive = hiveAttestorFrom(options.hiveAttestation, {
+        appId,
+        env,
+        now,
+        refused: (p, detail) => security("attestation_failed", p, detail),
+    });
 
     /** Raises a security alert (and an audit line) about `who`. */
     function security(
@@ -705,7 +718,10 @@ export function createVault<H>(options: VaultOptions<H>) {
     }
 
     /** A requester asks colleagues' browsers for the password. */
-    function requestHandoff(p: Principal | null, publicKey: unknown): HandoffCreated {
+    async function requestHandoff(
+        p: Principal | null,
+        publicKey: unknown,
+    ): Promise<HandoffCreated> {
         requireSharer(p, "requester", "A hand-off request");
         const approval = approvalFor(policy(), p);
         if (approval === "deny") {
@@ -744,7 +760,16 @@ export function createVault<H>(options: VaultOptions<H>) {
         }
         recent.push(t);
         s.handoffRequests.set(p.userId, recent);
-        sweepHandoffs(t);
+        const attestation = hive ? await hive.attest(p, publicKey as string) : undefined;
+        // Hive took a moment: the vault may have locked, or this login got verified, meanwhile.
+        if (s.handle === null)
+            throw new VaultError(
+                "locked",
+                "The vault is locked: nobody can hand the password over",
+            );
+        if (isVerified(p.sid)) throw new VaultError("conflict", "This login is already verified");
+        const created = now();
+        sweepHandoffs(created);
         for (const [rid, r] of s.handoffs) if (r.sid === p.sid) s.handoffs.delete(rid);
         if (s.handoffs.size >= MAX_HANDOFFS)
             throw new VaultError("conflict", "Too many open requests. Try again in a minute.");
@@ -757,8 +782,9 @@ export function createVault<H>(options: VaultOptions<H>) {
             name: p.name,
             ...(p.ip ? { ip: p.ip } : {}),
             publicKey: publicKey as string,
-            createdAt: t,
+            createdAt: created,
             approval,
+            ...(attestation ? { attestation } : {}),
             answer: null,
             declined: false,
         });
@@ -768,7 +794,7 @@ export function createVault<H>(options: VaultOptions<H>) {
         } catch (e) {
             console.error("[vault-handoff] nudge failed:", e instanceof Error ? e.message : e);
         }
-        return { id: rid, expiresAt: t + HANDOFF_TTL_MS, requesterUserId: p.userId };
+        return { id: rid, expiresAt: created + HANDOFF_TTL_MS, requesterUserId: p.userId };
     }
 
     /** The open requests a donor may answer (never its own session's). */
@@ -791,6 +817,7 @@ export function createVault<H>(options: VaultOptions<H>) {
                         publicKey: r.publicKey,
                         expiresAt: r.createdAt + HANDOFF_TTL_MS,
                         approval: current === "auto" && r.approval === "auto" ? "auto" : "manual",
+                        ...(r.attestation ? { requesterAttestation: r.attestation } : {}),
                     } satisfies HandoffRequestForDonor,
                 ];
             });

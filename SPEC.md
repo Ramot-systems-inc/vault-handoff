@@ -68,7 +68,9 @@ password is not on disk.
   only defence is TLS with a certificate the browser verifies (the JavaScript
   doing the encryption arrives over that same channel). The verification code
   (section 8.5) lets two people who compare it detect a substituted hand-off
-  key; v1 does not enforce it.
+  key; v1 does not enforce it. Hive key attestation (section 8.7) doesn't
+  change this either: the app server holds its users' Hive tokens, so a
+  compromised one can have Hive attest a key of its own.
 - **Real-time passive sniffing** is handled by TLS; the application-layer
   encryption is defence in depth there.
 - **XSS** or a malicious browser extension in a logged-in tab.
@@ -339,12 +341,57 @@ disk). Closing every tab forgets it; logout broadcasts `forget`. A tab
 holding it re-submits it (sealed) when it sees the vault locked after a
 server restart.
 
+### 8.7 Hive key attestation (optional)
+
+With it on, the server relays a hand-off request only once Hive, the
+deployment's identity provider, vouches that the requester's ephemeral key
+belongs to a live staff member. A session forged against the app alone (for
+example with a leaked session secret) has no Hive token, so it gets no
+attestation; a staff member Hive has since deactivated or demoted gets none
+either.
+
+- **On** with the option, else when `VAULT_HANDOFF_HIVE_URL` is set to Hive's
+  SSO issuer (e.g. `https://hive.example/api/core/sso`, Hive's
+  `OIDC_ISS_ENDPOINT`). `VAULT_HANDOFF_HIVE_MIN_CLEARANCE` (default 3, Segel)
+  is the lowest clearance that may receive the password. The option `false`
+  turns it off.
+- The principal carries `hiveToken`: the user's Hive API token (what Hive's
+  SSO exchange returned). Implementations send it only to Hive and never log
+  it.
+- `POST /handoff`, after the rules of section 8.2 and before the request is
+  stored, asks Hive: `POST <issuer>/attest-key/` with
+  `Authorization: Bearer <hiveToken>` and
+  `{ "public_key": <requester key>, "audience": <appId> }`, 5-second timeout.
+  - No `username` in the principal: `forbidden`. No `hiveToken`, or Hive
+    answers 401: `refresh` (sign in through Hive again).
+  - Hive answers 403, or its attestation fails a check below: `forbidden` and
+    an `attestation_failed` alert.
+  - Hive unreachable, any other status, or its JWKS unusable: `unavailable`
+    (503). Not an alert.
+- **Checks.** The answer's `token` is a compact JWS:
+  - header `alg` `RS256`, `typ` `hive-key-attestation+jwt`, and a `kid` found
+    in `<issuer>/.well-known/jwks.json` (RSA keys, `use` absent or `sig`;
+    cached 10 minutes; an unknown `kid` refetches it, at most once a minute);
+  - an RSASSA-PKCS1-v1_5 SHA-256 signature by that key;
+  - claims: `iss` equals the issuer; `aud` (a string or a list) contains the
+    app id; `exp` not before now and `iat` not after now, each with 30
+    seconds of leeway; `preferred_username` equals the principal's
+    `username` (case-insensitive); `clearance` at least the minimum; `cnf.jwk`
+    is `{ kty: "EC", crv: "P-256", x, y }` of the requester's key.
+- The stored request carries the token; donors get it as
+  `requesterAttestation` and may run the same checks themselves (with the
+  request's `requesterUsername` and `publicKey`) before prompting or
+  answering. A donor that does skips a request that fails them.
+
+Hive answers attestations to its own login tokens only: not personal access
+tokens, and not while a staff member impersonates a student.
+
 ## 9. HTTP binding
 
 Mounted under a prefix (default `/api/vault`). JSON bodies; every response
 has `Cache-Control: no-store`. The app authenticates the request and
-supplies the principal `{ sid, userId, name, canShare, username?, ip? }`
-(`username` for the policy, `ip` for alerts; the bindings fill `ip` from
+supplies the principal `{ sid, userId, name, canShare, username?, ip?, hiveToken? }`
+(`username` for the policy, `ip` for alerts, `hiveToken` for section 8.7; the bindings fill `ip` from
 `X-Real-IP`, the first `X-Forwarded-For` entry, or the peer address).
 
 | Method & path | Body | Response |
@@ -354,7 +401,7 @@ supplies the principal `{ sid, userId, name, canShare, username?, ip? }`
 | `POST /submit` | `{ purpose: "submit" \| "create", sealed }` | `{ unlocked, created }` |
 | `POST /change` | `{ sealed }` | `{ changed: true }` |
 | `POST /handoff` | `{ publicKey }` | `{ id, expiresAt, requesterUserId }` (the user id bound into the context) |
-| `GET /handoff` | | `[ { id, requesterUserId, requesterName, requesterUsername?, publicKey, expiresAt, approval } ]` |
+| `GET /handoff` | | `[ { id, requesterUserId, requesterName, requesterUsername?, publicKey, expiresAt, approval, requesterAttestation? } ]` |
 | `GET /handoff/<id>` | | `{ state: "pending", expiresAt }` \| `{ state: "answered", answer: { epk, iv, ct, donorName, donorUserId } }` \| `{ state: "declined" }` \| `{ state: "expired" }` |
 | `PUT /handoff/<id>` | `{ sealed: { epk, iv, ct } }` | `{ ok: true }` |
 | `POST /handoff/<id>/decline` | `{}` | `{ declined: true }` |
@@ -378,6 +425,7 @@ Errors: `{ error: { code, message, retryAfterMs? } }` with
 | `gone` | 410 | the challenge or request is unknown or expired |
 | `locked` | 423 | the vault is locked |
 | `rate_limited` | 429 | too many wrong passwords, or too many hand-off requests |
+| `unavailable` | 503 | Hive can't be reached to attest a key (section 8.7) |
 
 Messages are English defaults; apps translate by `code`.
 
@@ -399,6 +447,7 @@ students probing its paths.
 | `handoff_probe` | a login polls another session's request, or answers its own |
 | `unauthorized_action` | a login without `canShare` asks for a hand-off, or one that isn't verified answers, declines or locks |
 | `unknown_route` | an authenticated request to a route that doesn't exist |
+| `attestation_failed` | Hive refuses to attest a requester's key, or its attestation fails a check (section 8.7) |
 
 Not alerts (ordinary UI races): unauthenticated calls, expired challenges,
 listing requests before verifying, answering a request that already closed.

@@ -134,6 +134,23 @@ Mattermost:
 Apps can pass `alerts:` sinks instead, including `peekabooAlerts(...)` to tweet
 through Peek-a-Boo like Bluz. Alerts are throttled and never slow a request.
 
+**Hive key attestation** (SPEC section 8.7, optional): Hive must vouch for a
+requester before the vault relays a hand-off request. Hive signs (with its
+OIDC key) that this signed-in staff member holds this request's key, after it
+checks that the account is still active and has staff clearance. A session
+forged against the app alone, for example with a leaked `NEXTAUTH_SECRET`,
+has no Hive token, so it gets nothing.
+
+| Variable | |
+|---|---|
+| `VAULT_HANDOFF_HIVE_URL` | Hive's SSO issuer, e.g. `https://hive.example/api/core/sso` (turns it on) |
+| `VAULT_HANDOFF_HIVE_MIN_CLEARANCE` | lowest clearance that may receive the password (default 3, Segel) |
+
+Put the user's Hive token in the principal: `hiveToken: session.accessToken`
+(NextAuth) or `hive_token=...` (Flask). Donor browsers can check the
+attestation themselves: `createDonor({ ..., hive: { issuer } })`. This doesn't
+cover a compromised app server: it holds its users' Hive tokens.
+
 ## Development
 
 ```bash

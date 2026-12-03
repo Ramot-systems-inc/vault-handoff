@@ -91,7 +91,7 @@ test("policy file: shared via VAULT_HANDOFF_POLICY, re-read on change, fails clo
 test("a denied login can't ask for the password, and staff hear about it", async (t) => {
     const { vault, alerts } = await unlocked(t, { handoffPolicy: { deny: ["staff2"] } });
     const pub = (await newKeyPair()).publicKey;
-    assert.throws(() => vault.requestHandoff(principal(2), pub), code("forbidden"));
+    await assert.rejects(async () => vault.requestHandoff(principal(2), pub), code("forbidden"));
     assert.deepEqual(kinds(alerts), ["handoff_denied"]);
     assert.equal(alerts[0].username, "staff2");
 });
@@ -100,8 +100,8 @@ test("donors see each request's approval; a later deny hides an open request", a
     let policy = parseHandoffPolicy({ auto: ["staff2"] });
     const { vault } = await unlocked(t, { handoffPolicy: () => policy });
     const pub = (await newKeyPair()).publicKey;
-    vault.requestHandoff(principal(2), pub);
-    vault.requestHandoff(principal(3), pub);
+    await vault.requestHandoff(principal(2), pub);
+    await vault.requestHandoff(principal(3), pub);
     const approvals = Object.fromEntries(
         vault.listHandoffs(principal(1)).map((r) => [r.requesterUsername, r.approval]),
     );
@@ -237,15 +237,15 @@ test("an expired challenge is not an alert (a slow login, not an attack)", async
 test("hand-off abuse: probing, unauthorized answers, floods, unknown routes, unverified lock", async (t) => {
     const { vault, alerts } = await unlocked(t, { maxHandoffRequests: 3 });
     const pub = (await newKeyPair()).publicKey;
-    const r = vault.requestHandoff(principal(2), pub);
+    const r = await vault.requestHandoff(principal(2), pub);
     const sealed = await seal(pub, handoffContext("test-app", r.id, "user-2"), { password: "x" });
 
     assert.deepEqual(vault.pollHandoff(principal(3), r.id), { state: "expired" });
     assert.throws(() => vault.answerHandoff(principal(3), r.id, sealed), code("unverified"));
     assert.throws(() => vault.answerHandoff(principal(1), r.id, { iv: 1 }), code("invalid"));
     assert.throws(() => vault.lockBy(principal(5)), code("unverified"));
-    assert.throws(
-        () => vault.requestHandoff(principal(4, { canShare: false }), pub),
+    await assert.rejects(
+        async () => vault.requestHandoff(principal(4, { canShare: false }), pub),
         code("forbidden"),
     );
     const unknown = await handleVaultRequest(vault, {
@@ -265,9 +265,9 @@ test("hand-off abuse: probing, unauthorized answers, floods, unknown routes, unv
     ]);
 
     alerts.length = 0;
-    vault.requestHandoff(principal(2), pub);
-    vault.requestHandoff(principal(2), pub);
-    assert.throws(() => vault.requestHandoff(principal(2), pub), code("rate_limited"));
+    await vault.requestHandoff(principal(2), pub);
+    await vault.requestHandoff(principal(2), pub);
+    await assert.rejects(async () => vault.requestHandoff(principal(2), pub), code("rate_limited"));
     assert.deepEqual(kinds(alerts), ["handoff_flood"]);
 });
 

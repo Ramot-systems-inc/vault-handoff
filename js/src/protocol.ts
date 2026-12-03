@@ -55,6 +55,11 @@ export type Principal = {
     username?: string;
     /** The client's network address, for security alerts only. */
     ip?: string;
+    /**
+     * The user's Hive API token, for Hive key attestations (SPEC section 8.7).
+     * Sent only to Hive, never logged.
+     */
+    hiveToken?: string;
 };
 
 export type Challenge = { id: string; publicKey: string; expiresAt: number };
@@ -76,8 +81,10 @@ export type HandoffRequestForDonor = {
     requesterUsername?: string;
     publicKey: string;
     expiresAt: number;
-    /** uto: the policy lets a donor browser answer unattended. manual: ask a person. */
+    /** auto: the policy lets a donor browser answer unattended. manual: ask a person. */
     approval: "auto" | "manual";
+    /** Hive's attestation of publicKey (SPEC section 8.7), when the vault requires one. */
+    requesterAttestation?: string;
 };
 
 export type HandoffAnswer = Sealed & { donorName: string; donorUserId: string };
@@ -100,7 +107,8 @@ export type ErrorCode =
     | "pending_change"
     | "gone"
     | "locked"
-    | "rate_limited";
+    | "rate_limited"
+    | "unavailable";
 
 export const HTTP_STATUS: Readonly<Record<ErrorCode, number>> = {
     invalid: 400,
@@ -115,6 +123,7 @@ export const HTTP_STATUS: Readonly<Record<ErrorCode, number>> = {
     gone: 410,
     locked: 423,
     rate_limited: 429,
+    unavailable: 503,
 };
 
 export type ErrorBody = {
@@ -167,6 +176,14 @@ export function fromB64u(value: string): Uint8Array<ArrayBuffer> {
     const out = new Uint8Array(new ArrayBuffer(bin.length));
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
+}
+
+/** The base64url X and Y of a raw uncompressed P-256 point (a JWK's `x` and `y`). */
+export function publicKeyB64uParts(publicKey: string): { x: string; y: string } {
+    const raw = fromB64u(publicKey);
+    if (raw.length !== P256_RAW_LENGTH || raw[0] !== 0x04)
+        throw new VaultError("invalid", "Malformed public key");
+    return { x: toB64u(raw.subarray(1, 33)), y: toB64u(raw.subarray(33)) };
 }
 
 const utf8 = new TextEncoder();

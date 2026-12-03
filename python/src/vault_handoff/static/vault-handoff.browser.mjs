@@ -21,7 +21,8 @@ var HTTP_STATUS = {
   pending_change: 409,
   gone: 410,
   locked: 423,
-  rate_limited: 429
+  rate_limited: 429,
+  unavailable: 503
 };
 var VaultError = class extends Error {
   code;
@@ -61,6 +62,12 @@ function fromB64u(value) {
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
 }
+function publicKeyB64uParts(publicKey) {
+  const raw = fromB64u(publicKey);
+  if (raw.length !== P256_RAW_LENGTH || raw[0] !== 4)
+    throw new VaultError("invalid", "Malformed public key");
+  return { x: toB64u(raw.subarray(1, 33)), y: toB64u(raw.subarray(33)) };
+}
 var utf8 = new TextEncoder();
 function context(...fields) {
   return [PROTOCOL, ...fields.map((f) => toB64u(utf8.encode(f)))].join(".");
@@ -91,6 +98,121 @@ function passwordField(payload, key) {
   if (typeof v !== "string" || !v || v.length > MAX_PASSWORD_LENGTH)
     throw new VaultError("invalid", `Missing or invalid "${key}"`);
   return v;
+}
+
+// src/attestation.ts
+var ATTESTATION_TYPE = "hive-key-attestation+jwt";
+var DEFAULT_MIN_CLEARANCE = 3;
+var ATTESTATION_LEEWAY_MS = 3e4;
+var JWKS_MAX_AGE_MS = 10 * 6e4;
+var JWKS_MIN_REFETCH_MS = 6e4;
+var RS256 = { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" };
+var AttestationError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "AttestationError";
+  }
+};
+var defaultFetchJson = async (url) => {
+  const response = await fetch(url, { headers: { Accept: "application/json" } });
+  if (!response.ok) throw new Error(`HTTP ${response.status} from ${url}`);
+  return response.json();
+};
+var jwksUrl = (issuer) => `${issuer.replace(/\/+$/, "")}/.well-known/jwks.json`;
+function createJwksCache(issuer, fetchJson = defaultFetchJson, now = Date.now) {
+  let keys = /* @__PURE__ */ new Map();
+  let fetchedAt = -Infinity;
+  let inflight = null;
+  async function refresh() {
+    const body = await fetchJson(jwksUrl(issuer));
+    const list = body?.keys;
+    if (!Array.isArray(list)) throw new Error("Hive's JWKS has no keys");
+    const next = /* @__PURE__ */ new Map();
+    for (const jwk of list) {
+      if (jwk?.kty !== "RSA" || typeof jwk.kid !== "string") continue;
+      if (jwk.use !== void 0 && jwk.use !== "sig") continue;
+      const { kty, n, e } = jwk;
+      next.set(
+        jwk.kid,
+        await crypto.subtle.importKey("jwk", { kty, n, e }, RS256, false, ["verify"])
+      );
+    }
+    keys = next;
+    fetchedAt = now();
+  }
+  return async (kid) => {
+    const age = now() - fetchedAt;
+    if (age > JWKS_MAX_AGE_MS || !keys.has(kid) && age > JWKS_MIN_REFETCH_MS) {
+      inflight ??= refresh().finally(() => {
+        inflight = null;
+      });
+      await inflight;
+    }
+    const key = keys.get(kid);
+    if (!key) throw new AttestationError(`Hive has no signing key "${kid}"`);
+    return key;
+  };
+}
+function part(segment, what) {
+  try {
+    const value = JSON.parse(new TextDecoder().decode(fromB64u(segment)));
+    if (value && typeof value === "object" && !Array.isArray(value))
+      return value;
+  } catch {
+  }
+  throw new AttestationError(`Malformed attestation ${what}`);
+}
+async function verifyKeyAttestation(token, expected, getKey) {
+  if (typeof token !== "string" || token.length > 8192)
+    throw new AttestationError("Missing attestation");
+  const segments = token.split(".");
+  if (segments.length !== 3) throw new AttestationError("Malformed attestation");
+  const [h, c, s] = segments;
+  const header = part(h, "header");
+  if (header.alg !== "RS256") throw new AttestationError("Attestation is not RS256");
+  if (header.typ !== ATTESTATION_TYPE) throw new AttestationError("Not a Hive key attestation");
+  if (typeof header.kid !== "string") throw new AttestationError("Attestation has no key id");
+  let signature;
+  try {
+    signature = fromB64u(s);
+  } catch {
+    throw new AttestationError("Malformed attestation signature");
+  }
+  const key = await getKey(header.kid);
+  const signed = new TextEncoder().encode(`${h}.${c}`);
+  if (!await crypto.subtle.verify(RS256, key, signature, signed))
+    throw new AttestationError("Attestation signature is invalid");
+  const claims = part(c, "claims");
+  const now = (expected.now ?? Date.now)();
+  if (claims.iss !== expected.issuer.replace(/\/+$/, ""))
+    throw new AttestationError(`Attestation issued by ${String(claims.iss)}`);
+  const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+  if (!audiences.includes(expected.audience))
+    throw new AttestationError("Attestation is for another app");
+  if (typeof claims.exp !== "number" || claims.exp * 1e3 + ATTESTATION_LEEWAY_MS < now)
+    throw new AttestationError("Attestation expired");
+  if (typeof claims.iat !== "number" || claims.iat * 1e3 - ATTESTATION_LEEWAY_MS > now)
+    throw new AttestationError("Attestation issued in the future");
+  if (typeof claims.preferred_username !== "string" || claims.preferred_username.toLowerCase() !== expected.username.toLowerCase())
+    throw new AttestationError(
+      `Attestation names ${String(claims.preferred_username)}, not ${expected.username}`
+    );
+  const minClearance = expected.minClearance ?? DEFAULT_MIN_CLEARANCE;
+  if (typeof claims.clearance !== "number" || claims.clearance < minClearance)
+    throw new AttestationError(
+      `Clearance ${String(claims.clearance)} is below ${minClearance}`
+    );
+  const jwk = claims.cnf?.jwk;
+  let mine;
+  try {
+    mine = publicKeyB64uParts(expected.publicKey);
+  } catch (error) {
+    if (error instanceof VaultError) throw new AttestationError("Malformed public key");
+    throw error;
+  }
+  if (jwk?.kty !== "EC" || jwk.crv !== "P-256" || jwk.x !== mine.x || jwk.y !== mine.y)
+    throw new AttestationError("Attestation is for another key");
+  return claims;
 }
 
 // src/seal.ts
@@ -368,11 +490,36 @@ function createDonor(options) {
     pollMs = 0,
     onAnswered,
     onDeclined,
-    onError
+    onError,
+    hive
   } = options;
   if (mode === "approve" && !confirm)
     throw new Error('vault-handoff: mode "approve" needs a confirm callback');
+  const getKey = hive ? createJwksCache(hive.issuer, hive.fetchJson, hive.now) : null;
   const seen = /* @__PURE__ */ new Set();
+  async function attested(request) {
+    if (!hive || !getKey) return true;
+    try {
+      if (!request.requesterUsername)
+        throw new AttestationError("The request names no Hive username");
+      await verifyKeyAttestation(
+        request.requesterAttestation,
+        {
+          issuer: hive.issuer,
+          audience: client.appId,
+          publicKey: request.publicKey,
+          username: request.requesterUsername,
+          ...hive.minClearance === void 0 ? {} : { minClearance: hive.minClearance },
+          ...hive.now ? { now: hive.now } : {}
+        },
+        getKey
+      );
+      return true;
+    } catch (e) {
+      onError?.(e);
+      return false;
+    }
+  }
   let running = null;
   let stopped = false;
   async function decide(request) {
@@ -382,6 +529,7 @@ function createDonor(options) {
   }
   async function handle(request) {
     seen.add(request.id);
+    if (!await attested(request)) return;
     const decision = await decide(request);
     if (stopped || Date.now() > request.expiresAt) return;
     try {
@@ -504,6 +652,7 @@ async function autoVerify(client, keeper) {
   }
 }
 export {
+  AttestationError,
   CHALLENGE_TTL_MS,
   HANDOFF_TTL_MS,
   HTTP_STATUS,
@@ -520,6 +669,7 @@ export {
   autoVerify,
   context,
   createDonor,
+  createJwksCache,
   createMemoryKeeper,
   createVaultClient,
   fromB64u,
@@ -527,7 +677,9 @@ export {
   handoffContext,
   pad,
   passwordField,
+  publicKeyB64uParts,
   serverContext,
   toB64u,
-  unpad
+  unpad,
+  verifyKeyAttestation
 };
