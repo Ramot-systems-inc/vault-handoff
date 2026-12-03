@@ -10,7 +10,7 @@ browser that already holds it.
 Every message that carries the password is sealed to an ephemeral key that only
 ever exists in RAM, so a recording of today's traffic stays useless even to
 someone who later boots a disk snapshot of the server with its TLS keys. See
-[SPEC.md](https://github.com/Ramot-systems-inc/vault-handoff/blob/main/SPEC.md)
+[SPEC.md](https://github.com/Ramot-systems-inc/vault-handoff/blob/master/SPEC.md)
 for the protocol and the threat model.
 
 ## Install

@@ -29,7 +29,7 @@ lint = ["ruff==0.16.9"]
 
 [project.urls]
 Homepage = "https://github.com/Ramot-systems-inc/vault-handoff"
-Specification = "https://github.com/Ramot-systems-inc/vault-handoff/blob/main/SPEC.md"
+Specification = "https://github.com/Ramot-systems-inc/vault-handoff/blob/master/SPEC.md"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/vault_handoff"]
