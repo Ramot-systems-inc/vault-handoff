@@ -1,0 +1,57 @@
+# Dormant until the npm org and PyPI project exist (trusted publishing, no tokens):
+#   npm:  @ramot-systems-inc, trusted publisher = this repo + release.yml
+#   PyPI: vault-handoff, trusted publisher = this repo + release.yml, environment "pypi"
+# Then publish by pushing a tag v<version> matching js/package.json and python/pyproject.toml.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  npm:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: js
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - run: npm ci
+      - run: npm test
+      - name: Tag matches the package version
+        run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+      - run: npm publish --provenance --access public
+
+  pypi:
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install build -e ".[test]"
+      - run: python -m pytest -q
+      - name: Tag matches the package version
+        run: |
+          test "v$(python -c 'import vault_handoff; print(vault_handoff.__version__)')" = "$GITHUB_REF_NAME"
+      - run: python -m build
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: python/dist
