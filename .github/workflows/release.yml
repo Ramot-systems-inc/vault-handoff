@@ -1,10 +1,11 @@
-# Trusted publishing (OIDC), no tokens. One-time setup:
-#   npm:  package @ramot-systems-inc/vault-handoff > Settings > Trusted publishing:
-#         GitHub Actions, Ramot-systems-inc/vault-handoff, workflow release.yml.
-#         npm only offers this once the package exists, so 0.1.0 is published by hand.
-#   PyPI: (pending) trusted publisher for vault-handoff: Ramot-systems-inc/vault-handoff,
+# Trusted publishing (OIDC), no tokens. Configured once:
+#   npm:  `npm trust github @ramot-systems-inc/vault-handoff --file release.yml
+#         --repo Ramot-systems-inc/vault-handoff --allow-publish` (npm needs the package to exist,
+#         so 0.1.0 was published by hand; this job skips versions already on npm).
+#   PyPI: trusted publisher for vault-handoff: Ramot-systems-inc/vault-handoff,
 #         workflow release.yml, environment "pypi".
-# Release by pushing a tag v<version> matching js/package.json and python/pyproject.toml.
+# Release by pushing a tag v<version> on master matching js/package.json and
+# python/pyproject.toml.
 name: Release
 
 on:
@@ -35,7 +36,16 @@ jobs:
       - run: npm test
       - name: Tag matches the package version
         run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
-      - run: npm publish --provenance --access public
+      # Re-running a tag (or v0.1.0, which was published by hand) must not fail.
+      - name: Publish unless this version is already on npm
+        run: |
+          name=$(node -p 'require("./package.json").name')
+          version=$(node -p 'require("./package.json").version')
+          if npm view "$name@$version" version >/dev/null 2>&1; then
+            echo "$name@$version is already published; skipping."
+          else
+            npm publish --provenance --access public
+          fi
 
   pypi:
     runs-on: ubuntu-latest
@@ -60,3 +70,4 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: python/dist
+          skip-existing: true
