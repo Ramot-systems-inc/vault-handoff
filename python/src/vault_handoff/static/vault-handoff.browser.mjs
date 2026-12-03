@@ -129,6 +129,16 @@ async function importPublic(raw) {
     throw new VaultError("invalid", "Public key is not on P-256");
   }
 }
+async function handoffCode(publicKey) {
+  const raw = publicKeyBytes(publicKey);
+  const label = new TextEncoder().encode("vault-handoff/v1 code\0");
+  const input = new Uint8Array(label.length + raw.length);
+  input.set(label);
+  input.set(raw, label.length);
+  const digest = new DataView(await subtle().digest("SHA-256", input));
+  const n = String(digest.getUint32(0) % 1e6).padStart(6, "0");
+  return `${n.slice(0, 3)} ${n.slice(3)}`;
+}
 function checkSealedShape(value) {
   if (!value || typeof value !== "object")
     throw new VaultError("invalid", "Missing sealed payload");
@@ -302,7 +312,7 @@ function createVaultClient(options) {
     const request = await call("POST", "handoff", {
       publicKey: mine.publicKey
     });
-    opts.onRequested?.(request);
+    opts.onRequested?.({ ...request, code: await handoffCode(mine.publicKey) });
     const ctx = handoffContext(appId, request.id, request.requesterUserId);
     for (; ; ) {
       await sleep(opts.pollMs ?? 1e3, opts.signal);
@@ -312,6 +322,8 @@ function createVaultClient(options) {
       );
       if (state.state === "expired")
         throw new VaultError("gone", "Nobody handed the password over in time");
+      if (state.state === "declined")
+        throw new VaultError("forbidden", "A colleague declined the request");
       if (state.state === "pending") continue;
       const payload = await open(mine.privateKey, mine.publicKey, ctx, state.answer);
       return {
@@ -330,6 +342,9 @@ function createVaultClient(options) {
     );
     await call("PUT", `handoff/${encodeURIComponent(request.id)}`, { sealed });
   }
+  async function decline(request) {
+    await call("POST", `handoff/${encodeURIComponent(request.id)}/decline`, {});
+  }
   return {
     appId,
     status,
@@ -338,7 +353,8 @@ function createVaultClient(options) {
     lock,
     requestFromColleague,
     openRequests,
-    answer
+    answer,
+    decline
   };
 }
 
@@ -347,10 +363,11 @@ function createDonor(options) {
   const {
     client,
     getPassword,
-    mode = "approve",
+    mode = "policy",
     confirm,
     pollMs = 0,
     onAnswered,
+    onDeclined,
     onError
   } = options;
   if (mode === "approve" && !confirm)
@@ -358,12 +375,24 @@ function createDonor(options) {
   const seen = /* @__PURE__ */ new Set();
   let running = null;
   let stopped = false;
+  async function decide(request) {
+    if (mode === "policy" && request.approval === "auto") return "approve";
+    if (!confirm) return "skip";
+    return confirm({ ...request, code: await handoffCode(request.publicKey) });
+  }
   async function handle(request) {
     seen.add(request.id);
-    if (mode === "approve" && !await confirm(request)) return;
-    const password = getPassword();
-    if (!password || stopped || Date.now() > request.expiresAt) return;
+    const decision = await decide(request);
+    if (stopped || Date.now() > request.expiresAt) return;
     try {
+      if (decision === "decline") {
+        await client.decline(request);
+        onDeclined?.(request);
+        return;
+      }
+      if (decision !== "approve" && decision !== true) return;
+      const password = getPassword();
+      if (!password) return;
       await client.answer(request, password);
       onAnswered?.(request);
     } catch (e) {
@@ -494,6 +523,7 @@ export {
   createMemoryKeeper,
   createVaultClient,
   fromB64u,
+  handoffCode,
   handoffContext,
   pad,
   passwordField,

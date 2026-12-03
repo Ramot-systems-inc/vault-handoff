@@ -4,6 +4,7 @@ and JSON body out. ``flask.py`` wraps it; any WSGI framework can."""
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from collections.abc import Sequence
 from typing import Any
@@ -29,9 +30,14 @@ def _route(
 ) -> Any:
     head = path[0] if path else ""
     rid = path[1] if len(path) > 1 else None
-    if len(path) > 2:
-        raise VaultError("not_found", "Unknown route")
-    key = f"{method.upper()} {head}{'' if rid is None else '/:id'}"
+    action = path[2] if len(path) > 2 else None
+    key = (
+        "unknown"
+        if len(path) > 3
+        else f"{method.upper()} {head}"
+        + ("" if rid is None else "/:id")
+        + ("" if action is None else f"/{action}")
+    )
     if p is None:
         raise VaultError("unauthenticated", "Log in first")
     if key == "GET status":
@@ -52,6 +58,10 @@ def _route(
         return vault.poll_handoff(p, rid or "")
     if key == "PUT handoff/:id":
         return vault.answer_handoff(p, rid or "", _field(body, "sealed"))
+    if key == "POST handoff/:id/decline":
+        return vault.decline_handoff(p, rid or "")
+    shown = "/".join(path)[:120]
+    vault.security("unknown_route", p, f"No vault route {method.upper()} /{shown}")
     raise VaultError("not_found", "Unknown route")
 
 
@@ -61,8 +71,12 @@ def handle_request(
     path: Sequence[str],
     body: Any,
     principal: Principal | None,
+    ip: str | None = None,
 ) -> tuple[int, Any]:
-    """Never raises: errors become SPEC section 9 error bodies."""
+    """Never raises: errors become SPEC section 9 error bodies. ``ip``: the
+    client's address, for security alerts (unless the principal has one)."""
+    if principal is not None and ip and not principal.ip:
+        principal = dataclasses.replace(principal, ip=ip)
     try:
         return 200, _route(vault, method, path, body, principal)
     except VaultError as error:

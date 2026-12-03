@@ -4,6 +4,26 @@
  */
 export * from "../protocol.js";
 export {
+    alertsFromEnv,
+    formatSecurityAlert,
+    markdownCodeSpan,
+    mattermostBotAlerts,
+    mattermostWebhookAlerts,
+    peekabooAlerts,
+    SECURITY_EVENT_TEXT,
+    type AlertSink,
+    type AlertsOption,
+    type SecurityEvent,
+    type SecurityEventKind,
+} from "./alerts.js";
+export {
+    approvalFor,
+    DEFAULT_POLICY,
+    parseHandoffPolicy,
+    type HandoffPolicy,
+    type HandoffPolicySource,
+} from "./policy.js";
+export {
     handleVaultRequest,
     NO_STORE_HEADERS,
     type VaultHttpRequest,

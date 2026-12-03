@@ -164,5 +164,19 @@
         }
       }
     ]
-  }
+  },
+  "handoffCodes": [
+    {
+      "publicKey": "BAfRIBLS404g9kL5lRV02AWplu0f9I7eWvvXUIEgidKrc2bGx2bqYJeHiuZgL4FiaDu6goaPgwTF1QpclU-r9F0",
+      "code": "066 631"
+    },
+    {
+      "publicKey": "BAOknJqs-xZBRUihRe2zmQxT4OeuQlgp9tzIXkD-1vhTF-sPuKe2dPlmPbGYlXJErT14XVoRqToL9HCX8pacAm8",
+      "code": "149 695"
+    },
+    {
+      "publicKey": "BMrf171dc0SODRDHvJNto-lvazGH2i81Eoh9dEn4HnOqPxGhLNHCy4YPGABM3qoG3yWxrFsJAer3XuTj83Ek2yw",
+      "code": "119 440"
+    }
+  ]
 }

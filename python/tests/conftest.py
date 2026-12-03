@@ -85,6 +85,7 @@ def principal(n: int, **extra: Any) -> Principal:
         "sid": f"sid-{n}",
         "user_id": f"user-{n}",
         "name": f"User {n}",
+        "username": f"staff{n}",
         "can_share": True,
     }
     fields.update(extra)
@@ -108,7 +109,12 @@ class Factory:
     def __init__(self, tmp_path: Path) -> None:
         self.tmp_path = tmp_path
         self.vaults: list[Vault[Any]] = []
+        self.alerts: dict[int, list[Any]] = {}
         self.count = 0
+
+    def alerts_of(self, vault: Vault[Any]) -> list[Any]:
+        """Security alerts the vault raised (sinks run inline in tests)."""
+        return self.alerts[id(vault)]
 
     def __call__(self, data_dir: Path | None = None, **options: Any):
         if data_dir is None:
@@ -117,6 +123,7 @@ class Factory:
             data_dir.mkdir()
         storage = options.pop("storage", None) or FakeStorage(data_dir)
         events: list[Any] = []
+        alerts: list[Any] = []
         defaults: dict[str, Any] = {
             "app_id": "test-app",
             "data_dir": data_dir,
@@ -126,10 +133,14 @@ class Factory:
             "allow_create": True,
             "lock_on_signals": False,
             "audit": events.append,
+            "alerts": alerts.append,
+            "env": {},
         }
         defaults.update(options)
         vault = Vault(**defaults)
+        vault._alert._background = False  # deliver inline so tests can assert
         self.vaults.append(vault)
+        self.alerts[id(vault)] = alerts
         return vault, data_dir, storage, events
 
     def copy(self, source: Path) -> Path:

@@ -1,5 +1,5 @@
 /*
- * Keeps the DB password in this tab's memory only (SPEC section 8.4), and
+ * Keeps the DB password in this tab's memory only (SPEC section 8.6), and
  * shares it with other tabs of the same origin, for the same user, over a
  * BroadcastChannel: in-browser IPC that never touches the network or the
  * disk. Closing every tab forgets it.

@@ -9,7 +9,12 @@ import pytest
 
 from vault_handoff.kdf import KdfParams, check_verifier, derive_keys, make_verifier
 from vault_handoff.protocol import VaultError, context, from_b64u, pad, to_b64u
-from vault_handoff.seal import open_sealed, private_key_from_jwk, seal_for_test_vector
+from vault_handoff.seal import (
+    handoff_code,
+    open_sealed,
+    private_key_from_jwk,
+    seal_for_test_vector,
+)
 
 VECTORS = json.loads(
     (Path(__file__).resolve().parents[2] / "vectors" / "v1.json").read_text("utf-8")
@@ -67,3 +72,8 @@ def test_deterministic_seals_match_and_open() -> None:
         tampered = dict(sealed, ct=to_b64u(bytes(ct)))
         with pytest.raises(VaultError):
             open_sealed(recipient, s["recipientPublicKey"], case["context"], tampered)
+
+
+def test_handoff_codes_match() -> None:
+    for c in VECTORS["handoffCodes"]:
+        assert handoff_code(c["publicKey"]) == c["code"]

@@ -66,14 +66,17 @@ password is not on disk.
   The server relays the hand-off and receives the password to derive the key;
   it could substitute public keys. Against an active network attacker, the
   only defence is TLS with a certificate the browser verifies (the JavaScript
-  doing the encryption arrives over that same channel).
+  doing the encryption arrives over that same channel). The verification code
+  (section 8.5) lets two people who compare it detect a substituted hand-off
+  key; v1 does not enforce it.
 - **Real-time passive sniffing** is handled by TLS; the application-layer
   encryption is defence in depth there.
 - **XSS** or a malicious browser extension in a logged-in tab.
 - **Insiders**: any principal the app marks `canShare` may receive the
-  password from a colleague. The donor's `approve` mode (section 8.3) puts a
-  person in the loop, which also stops a phished login from getting the
-  password silently.
+  password from a colleague, within the shared hand-off policy (section 8.3).
+  By default a person approves every hand-off, which also stops a phished
+  login from getting the password silently; security alerts (section 10)
+  make attempts visible to staff.
 
 ## 3. Encoding
 
@@ -224,9 +227,13 @@ In memory, per process:
   blocks that user for the rest of the window (`rate_limited`, with
   `retryAfterMs`).
 
-Status for a principal: `{ vault: "not_initialized" | "locked" | "ok", verified, canShare, colleaguesVerified, needsRefresh }`,
-where `colleaguesVerified` counts other verified sessions and
-`needsRefresh` means the principal has no session id.
+- `handoffRequests`: per user, timestamps of hand-off requests (section 8.2).
+
+Status for a principal: `{ vault: "not_initialized" | "locked" | "ok", verified, canShare, colleaguesVerified, needsRefresh, handoffApproval }`,
+where `colleaguesVerified` counts other verified sessions,
+`needsRefresh` means the principal has no session id, and
+`handoffApproval` is the principal's policy tier (section 8.3; `"deny"`
+without `canShare`): apps don't offer "ask a colleague" to `deny`.
 
 Operations serialise (one unlock, create or change at a time).
 
@@ -252,24 +259,78 @@ open, then submit it like a typed password: challenge + seal (section 5)
 ### 8.2 Rules
 
 - Requester: a principal with `canShare` and a session id, not verified, while
-  the vault is `ok`. One open request per session (a new one replaces it).
-  At most 50 open requests. TTL 60 seconds. A request is dropped once its
-  session is verified by other means.
+  the vault is `ok`, whose policy tier (section 8.3) is not `deny` (`deny`
+  gets `forbidden`). One open request per session (a new one replaces it).
+  At most 10 requests per user per failure window (15 minutes; then
+  `rate_limited`). At most 50 open requests. TTL 60 seconds. A request is
+  dropped once its session is verified by other means.
 - Donor: a principal with `canShare` whose session is verified in the current
-  epoch, never the requester's own session.
+  epoch, never the requester's own session (`forbidden`).
 - The first answer wins; later answers get `conflict`.
+- A donor may **decline** a request: it closes for every donor, the
+  requester's next poll returns `{ state: "declined" }` (once), and a
+  `handoff_declined` alert (section 10) names the requester.
+- The relay re-reads the policy when listing and answering: a requester
+  denied after asking disappears from the list and can't be answered.
 - The relay validates shapes (point, IV and ciphertext sizes) and never sees
   plaintext.
 
-### 8.3 Donor modes (client side)
+### 8.3 Hand-off policy
 
-- `approve` (default): the app asks its user ("Dana asks for the DB password:
-  Approve / Deny") before sealing.
-- `auto`: answer every open request without asking.
+One JSON document every app of a deployment shares (e.g. Madash and DAPI
+read the same file), naming who may receive the password unattended:
+
+```json
+{
+  "default": "manual",
+  "auto": ["dana", "id:1234"],
+  "manual": ["guest.staff"],
+  "deny": ["mallory", "id:42"]
+}
+```
+
+- Tiers: `auto` (a donor's browser answers without asking), `manual` (a
+  person approves), `deny` (never: the login must type the password).
+- Entries are Hive usernames (case-insensitive; the principal's `username`)
+  or `id:<userId>`. The most restrictive match wins: `deny`, then `manual`,
+  then `auto`, then `default` (itself `"manual"` when absent). Other keys
+  than `default`, `auto`, `manual`, `deny`, `comment` and `$schema` are
+  errors.
+- Source: an option, else the file named by `VAULT_HANDOFF_POLICY`, else
+  everyone `manual`. A file is re-read when its modification time changes.
+  Unreadable or invalid at startup: the vault refuses to start. Later: it
+  **fails closed**: nobody is `auto`, the last good `deny` list stays, and the
+  error is logged until the file is fixed.
+- Each open request carries `approval`: `"auto"` only if the requester's tier
+  is `auto` both when asking and now, otherwise `"manual"`.
+
+The policy is enforced by the server (it computes `approval` and refuses
+`deny`); donor browsers only choose whether to ask their user.
+
+### 8.4 Donor modes (client side)
+
+- `policy` (default): answer `approval: "auto"` requests without asking; ask
+  the user about the rest ("Dana asks for the DB password: Approve / Not me /
+  Decline"). With no prompt available, leave them to other colleagues.
+- `approve`: always ask, whatever the policy says.
 
 A donor never prompts twice for the same request id.
 
-### 8.4 Keeping the password in the browser
+### 8.5 Verification code
+
+Both sides can show a six-digit code derived from the requester's ephemeral
+public key:
+
+```
+n = uint32_be(SHA-256("vault-handoff/v1 code\0" || rawPublicKey)[0..4]) mod 1000000
+code = zero-padded 6 digits, as "123 456"
+```
+
+The requester's screen shows it while waiting; the donor's prompt shows the
+code of the key it is about to seal to. If they differ (compare aloud or on
+chat), the server substituted the key: decline. Vectors: `handoffCodes`.
+
+### 8.6 Keeping the password in the browser
 
 Only in memory: the tab holds it after the user typed or received it, and
 shares it with other tabs of the same origin, for the same user, over
@@ -282,7 +343,9 @@ server restart.
 
 Mounted under a prefix (default `/api/vault`). JSON bodies; every response
 has `Cache-Control: no-store`. The app authenticates the request and
-supplies the principal `{ sid, userId, name, canShare }`.
+supplies the principal `{ sid, userId, name, canShare, username?, ip? }`
+(`username` for the policy, `ip` for alerts; the bindings fill `ip` from
+`X-Real-IP`, the first `X-Forwarded-For` entry, or the peer address).
 
 | Method & path | Body | Response |
 |---|---|---|
@@ -291,9 +354,10 @@ supplies the principal `{ sid, userId, name, canShare }`.
 | `POST /submit` | `{ purpose: "submit" \| "create", sealed }` | `{ unlocked, created }` |
 | `POST /change` | `{ sealed }` | `{ changed: true }` |
 | `POST /handoff` | `{ publicKey }` | `{ id, expiresAt, requesterUserId }` (the user id bound into the context) |
-| `GET /handoff` | | `[ { id, requesterUserId, requesterName, publicKey, expiresAt } ]` |
-| `GET /handoff/<id>` | | `{ state: "pending", expiresAt }` \| `{ state: "answered", answer: { epk, iv, ct, donorName, donorUserId } }` \| `{ state: "expired" }` |
+| `GET /handoff` | | `[ { id, requesterUserId, requesterName, requesterUsername?, publicKey, expiresAt, approval } ]` |
+| `GET /handoff/<id>` | | `{ state: "pending", expiresAt }` \| `{ state: "answered", answer: { epk, iv, ct, donorName, donorUserId } }` \| `{ state: "declined" }` \| `{ state: "expired" }` |
 | `PUT /handoff/<id>` | `{ sealed: { epk, iv, ct } }` | `{ ok: true }` |
+| `POST /handoff/<id>/decline` | `{}` | `{ declined: true }` |
 | `POST /lock` | | `{ locked: true }` (verified sessions only) |
 
 `sealed` for `/submit` and `/change` is `{ challenge, epk, iv, ct }`.
@@ -313,6 +377,49 @@ Errors: `{ error: { code, message, retryAfterMs? } }` with
 | `pending_change` | 409 | an interrupted password change committed: enter the new password |
 | `gone` | 410 | the challenge or request is unknown or expired |
 | `locked` | 423 | the vault is locked |
-| `rate_limited` | 429 | too many wrong passwords |
+| `rate_limited` | 429 | too many wrong passwords, or too many hand-off requests |
 
 Messages are English defaults; apps translate by `code`.
+
+## 10. Security alerts
+
+Calls the apps' own UI never makes (network guessing, forged messages,
+attempts to talk a colleague's browser into handing the password over)
+raise a loud event that staff see in a chat channel, as Bluz does for
+students probing its paths.
+
+| kind | raised when |
+|---|---|
+| `password_guessing` | a user reaches the wrong-password limit, or tries again while limited |
+| `tampered_message` | a sealed message fails to open or is malformed, a request lacks one, an unknown purpose, an invalid hand-off public key or answer |
+| `challenge_misuse` | a message names a challenge of another session or purpose, or one this process never issued (a replay, or a restart mid-login) |
+| `handoff_denied` | a `deny` login asks for the password, or someone answers its request |
+| `handoff_declined` | a colleague declines a request (the alert names the requester) |
+| `handoff_flood` | a user exceeds the hand-off request limit |
+| `handoff_probe` | a login polls another session's request, or answers its own |
+| `unauthorized_action` | a login without `canShare` asks for a hand-off, or one that isn't verified answers, declines or locks |
+| `unknown_route` | an authenticated request to a route that doesn't exist |
+
+Not alerts (ordinary UI races): unauthenticated calls, expired challenges,
+listing requests before verifying, answering a request that already closed.
+
+An event holds `{ kind, appId, at, userId?, username?, name?, ip?, detail, suppressed? }`
+and is always logged (`[vault-handoff] SECURITY …`) and audited as
+`security.alert`. Delivery:
+
+- **On by default.** Destination from the environment, shared by every app:
+  `VAULT_HANDOFF_ALERT_WEBHOOK` (a Mattermost incoming webhook), or
+  `MATTERMOST_URL` + `MATTERMOST_ACCESS_TOKEN` + `VAULT_HANDOFF_ALERT_CHANNEL`
+  (a channel URL or id; falls back to `TWEET_CHANNEL_URL`). Neither set: a
+  startup warning. Apps may pass sinks instead (also a Peek-a-Boo
+  `/api/tweet/student` sink).
+- **Opt-out:** `VAULT_HANDOFF_ALERTS=off`, or the `alerts: false` option.
+- **Never blocks or fails a request:** delivery is asynchronous and errors are
+  logged.
+- **Throttled:** one alert per kind and user (or address) per 5 minutes, and
+  at most 30 per 10 minutes overall; the next alert sent reports how many
+  were held back.
+- **Attacker text is inert:** names, addresses and details are shown inside
+  inline code spans fenced with more backticks than they contain, on one
+  line, so they can't format, link or mention anyone. Details are cut at
+  300 characters.

@@ -45,6 +45,7 @@ test("create, then lock, then unlock: the first login chooses the password", asy
         canShare: true,
         colleaguesVerified: 0,
         needsRefresh: false,
+        handoffApproval: "manual",
     });
     const keyFile = JSON.parse(readFileSync(path.join(dir, "dbkey.json"), "utf8"));
     assert.deepEqual(Object.keys(keyFile).sort(), ["kdf", "salt_kdf", "verifier", "version"]);

@@ -32,7 +32,15 @@ export type VaultStatus = {
     colleaguesVerified: number;
     /** The principal has no session id: refresh the login and ask again. */
     needsRefresh: boolean;
+    /**
+     * How a colleague's browser treats this login's hand-off requests under the
+     * shared policy (SPEC section 8.3): deny means don't offer the hand-off.
+     */
+    handoffApproval: HandoffApproval;
 };
+
+/** Hand-off policy tiers (SPEC section 8.3). */
+export type HandoffApproval = "auto" | "manual" | "deny";
 
 /** What the app tells the library about the caller. */
 export type Principal = {
@@ -43,6 +51,10 @@ export type Principal = {
     name: string;
     /** May take part in hand-offs (both directions). */
     canShare: boolean;
+    /** The Hive username: what the shared hand-off policy matches (SPEC section 8.3). */
+    username?: string;
+    /** The client's network address, for security alerts only. */
+    ip?: string;
 };
 
 export type Challenge = { id: string; publicKey: string; expiresAt: number };
@@ -61,8 +73,11 @@ export type HandoffRequestForDonor = {
     id: string;
     requesterUserId: string;
     requesterName: string;
+    requesterUsername?: string;
     publicKey: string;
     expiresAt: number;
+    /** uto: the policy lets a donor browser answer unattended. manual: ask a person. */
+    approval: "auto" | "manual";
 };
 
 export type HandoffAnswer = Sealed & { donorName: string; donorUserId: string };
@@ -70,6 +85,7 @@ export type HandoffAnswer = Sealed & { donorName: string; donorUserId: string };
 export type HandoffState =
     | { state: "pending"; expiresAt: number }
     | { state: "answered"; answer: HandoffAnswer }
+    | { state: "declined" }
     | { state: "expired" };
 
 export type ErrorCode =

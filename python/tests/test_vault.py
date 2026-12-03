@@ -54,6 +54,7 @@ def test_create_lock_unlock(make_vault) -> None:
         "canShare": True,
         "colleaguesVerified": 0,
         "needsRefresh": False,
+        "handoffApproval": "manual",
     }
     key_file = json.loads((data / "dbkey.json").read_text())
     assert sorted(key_file) == ["kdf", "salt_kdf", "verifier", "version"]
