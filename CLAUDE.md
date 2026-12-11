@@ -4,10 +4,12 @@ Shared library (npm + PyPI) for the DB-password vault and its E2E hand-off.
 [SPEC.md](SPEC.md) is normative: change it first, then both implementations,
 then the vectors.
 
+Org-wide rules live in the maintainers' workspace [`CLAUDE.md`](../CLAUDE.md), loaded
+automatically when this repo is cloned there.
+
 ## Rules
 
 - Changes that add no new feature may be committed and pushed directly to `master`. New features go on a feature branch with a PR.
-- Commit messages: `Vibe-<PastTenseVerb> ...` (e.g. `Vibe-Added change-password recovery`).
 - Public repo: CI runs on `ubuntu-latest` only, never on self-hosted runners.
 - Before pushing, run the same checks CI runs:
   - `cd js && npm run lint && npm test && npm run bundle` (and commit the bundle).
