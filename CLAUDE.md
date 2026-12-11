@@ -6,7 +6,7 @@ then the vectors.
 
 ## Rules
 
-- Never commit to `master`. Use a feature branch and open a PR.
+- Changes that add no new feature may be committed and pushed directly to `master`. New features go on a feature branch with a PR.
 - Commit messages: `Vibe-<PastTenseVerb> ...` (e.g. `Vibe-Added change-password recovery`).
 - Public repo: CI runs on `ubuntu-latest` only, never on self-hosted runners.
 - Before pushing, run the same checks CI runs:
